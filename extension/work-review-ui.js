@@ -86,24 +86,44 @@
       el('coverage-check').disabled = api.busy() || !api.state()?.snapshot || api.state()?.snapshot?.subtitleState === 'loading';
     }
     function discard() { return !edited || confirm(t('放弃尚未保存的字幕修正？')); }
+    function renderReference(run) {
+      const h = api.state()?.snapshot?.hint;
+      el('episode-reference').hidden = !h;
+      el('review-details').hidden = !run;
+      el('episode-reference-status').dataset.error = 'false';
+      bind(el('episode-reference-status'), () => {
+        if (!h) return '';
+        const state = !run ? t('暂无本集请求记录。') :
+          run.workToken?.startsWith('episode:base:') ? t('本集分析未就绪，此次翻译已继续。') :
+          run.workToken?.startsWith('episode:') ? t('本次请求使用了本集自动分析资料。') :
+          run.info.profile ? t('本次请求使用了已确认的作品资料。') : t('本次请求未使用作品资料。');
+        return t('播放集 ID {id} · {state}', { id: h.guid, state });
+      });
+      if (!run) return;
+      const profile = run.info.profile;
+      bind(el('review-profile'), () => profile ? `${profile.title} · ${profile.revision}` : t('本次请求未使用作品资料。'));
+      el('review-model').textContent = `${run.info.model} · ${run.info.protocol} · ${run.modes.join(', ')} · ${run.ruleVersions.join(', ')}`;
+      bind(el('review-aliases'), () => profile?.aliases || t('未提供'));
+      bind(el('review-context'), () => profile?.context || t('未提供'));
+      bind(el('review-tone'), () => profile?.tone || t('未提供'));
+      el('review-glossary').textContent = JSON.stringify(run.info.glossary, null, 2);
+      bind(el('review-origins'), () => Object.entries(run.info.origins).map(([key, origin]) =>
+        `${key}：${origin === 'work' ? t('作品资料') : t('全局词表')}`).join('；') || t('无术语'));
+      const suggestions = run.info.episodeSuggestions;
+      el('review-suggestions').hidden = !suggestions || !Object.keys(suggestions).length;
+      el('review-suggested-terms').textContent = suggestions ? JSON.stringify(suggestions, null, 2) : '';
+    }
     function renderRows() {
       const run = runs.find(r => r.key === el('review-runs').value);
+      renderReference(run);
       el('review-content').hidden = !run;
       el('review-rows').replaceChildren();
       if (!run) { controls(); return; }
-      const profile = run.info.profile;
       bind(el('review-summary'), () => t('{state} · {completed}/{total} 条 · 本版请求记录 {entries} 条 · {issues} 条待核对', {
         state: run.complete ? t('已完成') : run.cached ? t('部分完成') : t('译文缓存不可用'),
         completed: run.completed, total: run.total, entries: run.entries.length,
         issues: run.entries.filter(e => e.issues.length).length,
       }));
-      bind(el('review-profile'), () => profile ? `${profile.title} · ${profile.revision}` :
-        run.info.workEnabled ? t('已启用，但本次未匹配到作品资料') : t('本次未启用作品资料'));
-      el('review-model').textContent = `${run.info.model} · ${run.info.protocol} · ${run.modes.join(', ')} · ${run.ruleVersions.join(', ')}`;
-      bind(el('review-reference'), () => [profile?.aliases, profile?.context, profile?.tone].filter(Boolean).join('\n') || t('无背景或风格资料'));
-      el('review-glossary').textContent = JSON.stringify(run.info.glossary, null, 2);
-      bind(el('review-origins'), () => Object.entries(run.info.origins).map(([key, origin]) =>
-        `${key}：${origin === 'work' ? t('作品资料') : t('全局词表')}`).join('；') || t('无术语'));
       const query = el('review-query').value.trim().toLocaleLowerCase();
       const filter = el('review-filter').value;
       const rows = run.entries.filter(e => (filter !== 'issues' || e.issues.length) &&
@@ -175,6 +195,7 @@
     async function refresh() {
       if (pending || !discard()) return;
       pending = true; controls(); notice(() => t('正在读取本地请求记录…'));
+      let expired = false;
       try {
         const key = el('review-runs').value;
         runs = (await api.load()).runs;
@@ -185,8 +206,22 @@
         const hasRuns = !!runs.length;
         notice(() => hasRuns ? t('记录为实际提交请求时的资料快照；待核对项不是确定错译。') :
           t('暂无本集请求记录。旧译文或只命中旧缓存的翻译无法反推出当时使用的资料。'));
-      } catch (e) { notice(api.errorText(e), true); }
-      finally { pending = false; renderRows(); }
+      } catch (e) {
+        expired = e.message === 'WORK_CONTEXT_EXPIRED';
+        notice(api.errorText(e), true);
+      } finally {
+        pending = false;
+        if (expired) {
+          runs = [];
+          el('review-runs').replaceChildren();
+          el('review-rows').replaceChildren();
+          el('review-details').hidden = true;
+          el('review-content').hidden = true;
+          el('episode-reference-status').dataset.error = 'true';
+          bind(el('episode-reference-status'), api.errorText({ message: 'WORK_CONTEXT_EXPIRED' }));
+          controls();
+        } else renderRows();
+      }
     }
     el('coverage-check').addEventListener('click', checkCoverage);
     el('review-refresh').addEventListener('click', refresh);

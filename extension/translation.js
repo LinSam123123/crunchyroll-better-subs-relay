@@ -7,6 +7,11 @@ const el = id => document.getElementById(id);
 const manifest = chrome.runtime?.getManifest?.();
 el('version').textContent = manifest?.version_name || manifest?.version || '';
 const errors = {
+  INVALID_REASONING_EFFORT: '思考程度无效。',
+  INVALID_SERVICE_TIER: '中转加速档无效。',
+  BACKGROUND_UNAVAILABLE: '扩展后台未响应。请重新加载扩展，再打开翻译设置重试。',
+  REASONING_EFFORT_UNSUPPORTED: '此模型拒绝了思考程度设置。请试用服务商默认值；若模型必须思考，请选低。',
+  SERVICE_TIER_UNSUPPORTED: '服务商拒绝了加速档。请检查中转设置，或使用普通翻译。',
   INVALID_MODE: '翻译模式无效。',
   INVALID_GLOSSARY: '术语表应是 JSON 对象，键和值为非空文本；最多 200 项，每项不超过 200 字符。',
   STREAM_NOT_SUPPORTED: '接口未返回 SSE 流，请核对协议或切换分批模式。',
@@ -53,6 +58,9 @@ for (const [code, label] of Object.entries(labels)) {
 }
 let busy = false;
 let savedState = null;
+let modelsLoading = false;
+let modelListRevision = 0;
+let modelMessage = null;
 let currentStatus = { text: '正在读取设置…', error: false, params: undefined };
 function status(text, error = false, params) {
   currentStatus = { text, error, params };
@@ -94,9 +102,14 @@ function providerVisibility() {
   el('test').textContent = t(local ? 'Test local translation' : '测试连接');
   el('relayFields').hidden = !relay;
   el('relayFields').disabled = !relay;
+  el('loadModels').disabled = modelsLoading;
   el('translationMode').disabled = !relay;
   el('glossary').disabled = !relay;
   el('workEnabled').disabled = !relay;
+  el('episodeWorkFields').hidden = !relay;
+  el('episodeWorkFields').disabled = !relay;
+  el('episodeWork').disabled = !el('workEnabled').checked;
+  el('workTimeout').disabled = !el('episodeWork').checked || !el('workEnabled').checked;
   const stream = relay && el('translationMode').value === 'episode-stream';
   for (const id of ['batchSize', 'maxChars', 'concurrency']) el(id).disabled = stream || local;
   el('timeoutLabel').textContent = t(stream ? '首段／空闲超时（秒）' : '超时（秒）');
@@ -114,6 +127,7 @@ function refreshUiLanguage() {
     el('keyState').textContent = t(savedState.hasKey ? '已保存' : '未设置');
   }
   status(currentStatus.text, currentStatus.error, currentStatus.params);
+  renderModelStatus();
 }
 I.watch(refreshUiLanguage);
 I.ready.then(refreshUiLanguage);
@@ -123,6 +137,9 @@ function fill(state) {
   for (const id of ['provider', 'baseUrl', 'protocol', 'model', 'batchSize', 'maxChars']) el(id).value = c[id];
   el('concurrency').value = c.concurrency ?? 2;
   el('translationMode').value = c.translationMode || 'batch';
+  for (const id of ['reasoningEffort', 'quickServiceTier']) el(id).value = c[id] || '';
+  el('quickDefault').checked = c.quickDefault === true;
+  el('quickShortPrompt').checked = c.quickShortPrompt === true;
   el('glossary').value = Object.keys(c.glossary || {}).length ? JSON.stringify(c.glossary, null, 2) : '';
   el('timeout').value = c.timeoutMs / 1000;
   el('source').value = state.source;
@@ -130,12 +147,19 @@ function fill(state) {
   el('enabled').checked = state.enabled;
   el('autoTranslate').checked = state.autoTranslate === true;
   el('workEnabled').checked = state.workEnabled === true;
+  const work = R.workOptions(state.episodeWork);
+  el('episodeWork').checked = work.enabled;
+  el('workModel').value = work.model;
+  el('workReasoning').value = work.reasoningEffort;
+  el('workTier').value = work.serviceTier;
+  el('workTimeout').value = work.timeoutMs / 1000;
   el('apiKey').value = '';
   el('apiKey').placeholder = t(state.hasKey ? '留空保留当前密钥' : '输入密钥');
   el('keyState').textContent = t(state.hasKey ? '已保存' : '未设置');
   el('test').disabled = c.provider !== 'local' && (!state.hasKey || !state.authorized);
   el('localPrepare').disabled = c.provider !== 'local';
   el('clear').disabled = !state.hasKey;
+  resetModels();
   providerVisibility();
 }
 function payload() {
@@ -150,9 +174,16 @@ function payload() {
       batchSize: Number(el('batchSize').value), maxChars: Number(el('maxChars').value),
       concurrency: Number(el('concurrency').value),
       translationMode: el('translationMode').value, glossary,
+      reasoningEffort: el('reasoningEffort').value, quickServiceTier: el('quickServiceTier').value,
+      quickDefault: el('quickDefault').checked, quickShortPrompt: el('quickShortPrompt').checked,
     }),
     apiKey: el('apiKey').value.trim(), enabled: el('enabled').checked, autoTranslate: el('autoTranslate').checked,
     workEnabled: el('workEnabled').checked, target: el('target').value, source: el('source').value,
+    episodeWork: el('provider').value === 'relay' ? R.workOptions({
+      enabled: el('episodeWork').checked, model: el('workModel').value,
+      reasoningEffort: el('workReasoning').value, serviceTier: el('workTier').value,
+      timeoutMs: Number(el('workTimeout').value) * 1000,
+    }) : undefined,
   };
 }
 function setBusy(value) {
@@ -161,6 +192,81 @@ function setBusy(value) {
 }
 el('provider').addEventListener('change', providerVisibility);
 el('translationMode').addEventListener('change', providerVisibility);
+el('workEnabled').addEventListener('change', providerVisibility);
+el('episodeWork').addEventListener('change', providerVisibility);
+function renderModelStatus() {
+  const node = el('modelStatus');
+  node.hidden = !modelMessage;
+  node.textContent = modelMessage ? t(modelMessage.text) : '';
+  node.dataset.error = String(modelMessage?.error === true);
+  const hint = el('modelChoice').options[0];
+  if (hint) hint.textContent = t('选择模型');
+}
+function resetModels() {
+  modelListRevision++;
+  modelMessage = null;
+  el('modelChoice').replaceChildren();
+  el('workModelOptions').replaceChildren();
+  el('modelChoice').hidden = true;
+  el('modelChoiceLabel').hidden = true;
+  renderModelStatus();
+}
+for (const id of ['baseUrl', 'apiKey', 'provider']) el(id).addEventListener('input', resetModels);
+el('modelChoice').addEventListener('input', () => {
+  if (el('modelChoice').value) el('model').value = el('modelChoice').value;
+});
+el('model').addEventListener('input', () => {
+  const choice = el('modelChoice');
+  if (!choice.hidden) {
+    choice.value = el('model').value;
+    if (choice.selectedIndex < 0) choice.selectedIndex = 0;
+  }
+});
+el('loadModels').addEventListener('click', async () => {
+  if (busy || modelsLoading || el('provider').value !== 'relay') return;
+  resetModels();
+  const revision = modelListRevision;
+  try {
+    const baseUrl = R.baseUrl(el('baseUrl').value);
+    const apiKey = el('apiKey').value.trim();
+    const saved = savedState?.config.provider === 'local' ? savedState.cloudConfig : savedState?.config;
+    if (!apiKey && (!savedState?.hasKey || saved?.provider !== 'relay' ||
+        new URL(saved.baseUrl).origin !== new URL(baseUrl).origin)) throw new Error('KEY_REQUIRED');
+    const permission = chrome.permissions.request({ origins: [R.originPattern(baseUrl)] });
+    modelsLoading = true;
+    el('loadModels').disabled = true;
+    modelMessage = { text: '正在获取模型列表…' };
+    renderModelStatus();
+    if (!await permission) throw new Error('PERMISSION_DENIED');
+    if (revision !== modelListRevision) return;
+    const { models } = await send(MSG.MT_LIST_MODELS, { baseUrl, apiKey });
+    if (revision !== modelListRevision) return;
+    if (models.length) {
+      const choice = el('modelChoice');
+      choice.add(new Option(t('选择模型'), ''));
+      for (const model of models) {
+        choice.add(new Option(model, model));
+        el('workModelOptions').appendChild(new Option(model, model));
+      }
+      choice.value = el('model').value;
+      if (choice.selectedIndex < 0) choice.selectedIndex = 0;
+      choice.hidden = false;
+      el('modelChoiceLabel').hidden = false;
+      modelMessage = null;
+    } else {
+      modelMessage = { text: '接口未返回可选模型，请手动填写模型 ID。' };
+    }
+  } catch (err) {
+    if (revision !== modelListRevision) return;
+    modelMessage = { text: ['HTTP_404', 'HTTP_405', 'INVALID_MODEL_LIST'].includes(err.message)
+      ? '接口未返回可选模型，请手动填写模型 ID。'
+      : errors[err.message] || '无法获取模型列表，请手动填写模型 ID。', error: true };
+  } finally {
+    modelsLoading = false;
+    el('loadModels').disabled = false;
+    renderModelStatus();
+  }
+});
 el('settings').addEventListener('input', () => {
   el('localPrepare').disabled = true;
   el('test').disabled = true;

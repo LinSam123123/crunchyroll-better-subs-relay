@@ -8,9 +8,9 @@
     ? Array.isArray(value) ? value.map(canonical) : Object.fromEntries(Object.entries(value)
       .sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => [k, canonical(v)]))
     : value;
-  function identity(info) {
-    const { mode, rules, ...content } = info;
-    return JSON.stringify(canonical(content));
+  function identity(info, includeEpisodeSuggestions = true) {
+    const { mode, rules, episodeSuggestions, ...content } = info;
+    return JSON.stringify(canonical(includeEpisodeSuggestions ? { ...content, episodeSuggestions } : content));
   }
   const word = c => !!c && /[\p{L}\p{N}_]/u.test(c);
   function spans(text, source) {
@@ -90,7 +90,9 @@
   }
   function effective(cfg, record, enabled) {
     return { provider: cfg.provider, protocol: cfg.protocol, model: cfg.model, rules: VERSION,
-      workEnabled: enabled === true, profile: record ? {
+      workEnabled: enabled === true,
+      ...(cfg.workContext?.suggested_terms ? { episodeSuggestions: { ...cfg.workContext.suggested_terms } } : {}),
+      profile: record ? {
         key: record.key, revision: record.revision, title: record.title, aliases: record.aliases,
         context: record.context, tone: record.tone,
       } : null, glossary: { ...cfg.glossary }, origins: Object.fromEntries(Object.keys(cfg.glossary).map(k =>
@@ -99,12 +101,17 @@
   async function record(storage, cache, inputs, info) {
     const key = PREFIX + cache.key;
     const old = (await storage.get(key))[key];
+    const includeEpisodeSuggestions = old?.info.episodeSuggestions !== undefined;
     if (old && (old.guid !== cache.guid || old.configTag !== cache.configTag || old.total !== cache.total ||
-        old.workToken !== (cache.workToken || '') || identity(old.info) !== identity(info))) {
+        old.workToken !== (cache.workToken || '') ||
+        identity(old.info, includeEpisodeSuggestions) !== identity(info, includeEpisodeSuggestions))) {
       fail('REVIEW_CONTEXT_CHANGED');
     }
     const row = old ? { ...old, inputs: old.inputs.slice() } : { key: cache.key, guid: cache.guid, configTag: cache.configTag, workToken: cache.workToken || '',
       target: cache.target, total: cache.total, info, inputs: Array(cache.total).fill(null), requests: 0, created: Date.now() };
+    if (old && !includeEpisodeSuggestions && info.episodeSuggestions) {
+      row.info = { ...row.info, episodeSuggestions: info.episodeSuggestions };
+    }
     const seen = new Set();
     for (const input of inputs) {
       if (!Number.isInteger(input.index) || input.index < 0 || input.index >= cache.total || seen.has(input.index) ||

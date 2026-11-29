@@ -90,7 +90,9 @@
     // selectors cross into the page.  mtSource '' = auto-pick the best track.
     { key: 'mtEnabled',            attr: 'data-cr-mt-enabled',     default: false,      type: 'bool'   },
     { key: 'mtAutoTranslate',      attr: 'data-cr-mt-auto',        default: false,      type: 'bool'   },
+    { key: 'mtQuickDefault',       attr: 'data-cr-mt-quick',       default: false,      type: 'bool'   },
     { key: 'mtWorkEnabled',        attr: 'data-cr-mt-work-enabled', default: false,      type: 'bool'   },
+    { key: 'mtEpisodeWork',        attr: 'data-cr-mt-episode-work', default: false,     type: 'bool'   },
     { key: 'mtProvider',           attr: 'data-cr-mt-provider',    default: 'relay',    type: 'string' },
     { key: 'mtTarget',             attr: 'data-cr-mt-target',      default: 'zh-CN',    type: 'string' },
     { key: 'mtSource',             attr: 'data-cr-mt-source',      default: 'en-US',    type: 'string' },

@@ -42,8 +42,27 @@
             <input id="baseUrl" type="url" placeholder="https://your-provider.example/v1" translate="no" data-i18n-ignore spellcheck="false" autocomplete="off" required>
             <div class="grid">
               <div><label for="protocol">接口协议</label><select id="protocol"><option value="chat-completions">Chat Completions</option><option value="responses">Responses</option></select></div>
-              <div><label for="model">模型 ID</label><input id="model" placeholder="模型名称" spellcheck="false" maxlength="200" required></div>
+              <div><label for="reasoningEffort">思考程度</label><select id="reasoningEffort">
+                <option value="">服务商默认</option><option value="none">不思考</option>
+                <option value="minimal">极低</option><option value="low">低</option>
+                <option value="medium">中</option><option value="high">高</option><option value="xhigh">极高</option>
+              </select></div>
             </div>
+            <label for="model">模型 ID</label>
+            <div class="model-controls">
+              <input id="model" placeholder="模型名称" spellcheck="false" maxlength="200" required>
+              <button id="loadModels" type="button">获取模型列表</button>
+            </div>
+            <label id="modelChoiceLabel" for="modelChoice" hidden>选择模型</label>
+            <select id="modelChoice" data-i18n-ignore hidden></select>
+            <p id="modelStatus" role="status" aria-live="polite" data-i18n-ignore hidden></p>
+            <label class="check work-toggle"><input id="quickDefault" type="checkbox">默认使用快速翻译</label>
+            <label class="check work-toggle"><input id="quickShortPrompt" type="checkbox">快速翻译时使用精简提示词</label>
+            <label for="quickServiceTier">快速翻译的中转加速</label>
+            <select id="quickServiceTier">
+              <option value="">关闭</option><option value="fast">Fast</option><option value="priority">Priority</option>
+            </select>
+            <p class="field-note">加速可能消耗更多额度，按中转站规则计费。</p>
           </fieldset>
           <label id="keyLabel" for="apiKey">API Key <span id="keyState" data-i18n-ignore></span></label>
           <input id="apiKey" type="password" autocomplete="off" spellcheck="false" maxlength="4096" data-i18n-ignore placeholder="输入密钥">
@@ -61,6 +80,22 @@
           <label for="glossary">术语表（JSON，可选）</label>
           <textarea id="glossary" rows="4" spellcheck="false" maxlength="12000" translate="no" data-i18n-ignore placeholder='{"Roxy":"洛琪希","Eris":"艾莉丝","Man-God":"人神"}'></textarea>
           <label class="check work-toggle"><input id="workEnabled" type="checkbox">作品资料辅助翻译</label>
+          <fieldset id="episodeWorkFields">
+            <label class="check work-toggle"><input id="episodeWork" type="checkbox">切集时自动分析本集资料</label>
+            <p class="field-note">自动分析会向中转发送少量本集字幕，可能消耗额度。</p>
+            <div class="grid">
+              <div><label for="workModel">作品资料模型</label><input id="workModel" list="workModelOptions" placeholder="留空使用翻译模型" maxlength="200" spellcheck="false"><datalist id="workModelOptions" data-i18n-ignore></datalist></div>
+              <div><label for="workReasoning">作品资料思考程度</label><select id="workReasoning">
+                <option value="">服务商默认</option><option value="none">不思考</option>
+                <option value="minimal">极低</option><option value="low">低</option>
+                <option value="medium">中</option><option value="high">高</option><option value="xhigh">极高</option>
+              </select></div>
+              <div><label for="workTier">作品资料中转加速</label><select id="workTier">
+                <option value="">关闭</option><option value="fast">Fast</option><option value="priority">Priority</option>
+              </select></div>
+              <div><label for="workTimeout">自动分析等待上限（秒）</label><input id="workTimeout" type="number" min="2" max="20" step="1" value="6" required></div>
+            </div>
+          </fieldset>
           <a href="work.html">已确认的作品资料</a>
           </div>
         </section>

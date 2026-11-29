@@ -22,6 +22,27 @@
   </header>
   <main>
     <p id="status" role="status" aria-live="polite">正在读取资料…</p>
+    <section id="episode-reference" hidden>
+      <h2>本集实际翻译资料</h2>
+      <p id="episode-reference-status" class="meta" role="status" aria-live="polite"></p>
+      <details id="review-details" open hidden>
+        <summary>实际使用的作品资料与词表</summary>
+        <dl>
+          <dt>作品 / 版本</dt><dd id="review-profile" translate="no" data-i18n-ignore></dd>
+          <dt>模型 / 模式</dt><dd id="review-model" translate="no" data-i18n-ignore></dd>
+          <dt>别名</dt><dd id="review-aliases" translate="no" data-i18n-ignore></dd>
+          <dt>背景与已知关系</dt><dd id="review-context" translate="no" data-i18n-ignore></dd>
+          <dt>对白风格</dt><dd id="review-tone" translate="no" data-i18n-ignore></dd>
+        </dl>
+        <h3>本次请求术语表</h3>
+        <pre id="review-glossary" translate="no" data-i18n-ignore></pre>
+        <p id="review-origins" translate="no" data-i18n-ignore class="meta"></p>
+        <div id="review-suggestions" hidden>
+          <h3>本集分析建议术语</h3>
+          <pre id="review-suggested-terms" class="review-source" translate="no" data-i18n-ignore></pre>
+        </div>
+      </details>
+    </section>
     <form id="work-form">
       <fieldset id="fields" disabled>
         <section>
@@ -74,7 +95,7 @@
           </div>
         </section>
         <section>
-          <h2>翻译参考</h2>
+          <h2>已确认的作品资料（可编辑）</h2>
           <label for="context">背景与已知关系</label>
           <textarea id="context" data-i18n-ignore rows="4" maxlength="1500"></textarea>
           <label for="tone">对白风格</label>
@@ -109,13 +130,6 @@
       <select id="review-runs"></select>
       <div id="review-content" hidden>
         <p id="review-summary" class="meta"></p>
-        <details id="review-details">
-          <summary>实际使用的作品资料与词表</summary>
-          <dl><dt>作品 / 版本</dt><dd id="review-profile" translate="no" data-i18n-ignore></dd><dt>模型 / 模式</dt><dd id="review-model" translate="no" data-i18n-ignore></dd></dl>
-          <p id="review-reference" translate="no" data-i18n-ignore class="review-source"></p>
-          <pre id="review-glossary" translate="no" data-i18n-ignore></pre>
-          <p id="review-origins" translate="no" data-i18n-ignore class="meta"></p>
-        </details>
         <label for="review-filter">显示条目</label>
         <select id="review-filter"><option value="issues">待核对</option><option value="all">全部</option><option value="corrected">已手动修正</option></select>
         <label for="review-query">原文 / 译文</label>

@@ -42,6 +42,7 @@ let budgetWrite = Promise.resolve();
 let progressWrite = Promise.resolve();
 let lookupWrite = Promise.resolve(), lookupActive = 0;
 let reviewWriting = false;
+const episodeWorkRequests = new Map();
 const safeError = e => /^(?:[A-Z][A-Z0-9_]*|HTTP_\d{3})$/.test(e?.message || '')
   ? e.message : (['AbortError', 'TimeoutError'].includes(e?.name) ? 'TIMEOUT_UNKNOWN' : 'NETWORK_UNKNOWN');
 const ITEM_REASONS = new Set(['MISSING_TEXT', 'NOT_STRING', 'EMPTY_TEXT', 'TEXT_TOO_LONG', 'SANITIZED_EMPTY']);
@@ -62,7 +63,8 @@ function contentSender(sender) {
 }
 async function readState() {
   await ready;
-  return chrome.storage.local.get({ ...SETTINGS.defaults(), relayConfig: null, mtApiKey: '', mtWorkProfiles: null, mtCloudConfig: null });
+  return chrome.storage.local.get({ ...SETTINGS.defaults(), relayConfig: null, mtApiKey: '', mtWorkProfiles: null,
+    mtCloudConfig: null, mtEpisodeWorkConfig: null });
 }
 function selectedConfig(s) {
   return RELAY.config(s.relayConfig || RELAY.DEFAULTS);
@@ -76,6 +78,8 @@ function publicState(s) {
   settings.mtConcurrency = s.relayConfig?.concurrency === 1 ? 1 : 2;
   settings.mtTimeoutMs = s.relayConfig?.timeoutMs || 25000;
   settings.mtTranslationMode = s.relayConfig?.provider === 'relay' ? (s.relayConfig.translationMode || 'batch') : 'batch';
+  settings.mtQuickDefault = s.relayConfig?.provider === 'relay' && s.relayConfig.quickDefault === true;
+  settings.mtEpisodeWork = s.relayConfig?.provider === 'relay' && s.mtEpisodeWorkConfig?.enabled === true;
   return { settings, configured: isConfigured(s) };
 }
 async function notifySettings() {
@@ -95,7 +99,22 @@ async function getConfig() {
   if (cfg.provider === 'local') authorized = true;
   else if (isConfigured(s)) authorized = await chrome.permissions.contains({ origins: [RELAY.originPattern(RELAY.host(cfg, s.mtApiKey))] });
   return { ok: true, config: cfg, cloudConfig: s.mtCloudConfig, hasKey: !!s.mtApiKey, authorized,
-    enabled: s.mtEnabled, autoTranslate: s.mtAutoTranslate === true, target: s.mtTarget, source: s.mtSource, workEnabled: s.mtWorkEnabled };
+    enabled: s.mtEnabled, autoTranslate: s.mtAutoTranslate === true, target: s.mtTarget, source: s.mtSource,
+    workEnabled: s.mtWorkEnabled, episodeWork: RELAY.workOptions(s.mtEpisodeWorkConfig || {}) };
+}
+async function listModels(payload) {
+  const base = RELAY.baseUrl(payload?.baseUrl);
+  const s = await readState();
+  const old = s.relayConfig?.provider === 'local' ? s.mtCloudConfig : s.relayConfig;
+  const sameDestination = old?.provider === 'relay' && new URL(old.baseUrl).origin === new URL(base).origin;
+  const draftKey = typeof payload?.apiKey === 'string' ? payload.apiKey.trim() : '';
+  const key = draftKey || (sameDestination ? s.mtApiKey : '');
+  if (!key) throw new Error('KEY_REQUIRED');
+  if (key.length > 4096 || /\s/.test(key)) throw new Error('INVALID_KEY');
+  if (!await chrome.permissions.contains({ origins: [RELAY.originPattern(base)] })) {
+    throw new Error('HOST_PERMISSION_REQUIRED');
+  }
+  return { ok: true, models: await RELAY.listModels(base, key) };
 }
 async function assistConfig() {
   const s = await chrome.storage.local.get({ subtitleAssistConfig: null, subtitleAssistKey: '', relayConfig: null, mtApiKey: '' });
@@ -147,7 +166,7 @@ async function assistExternal(payload) {
   try {
     const reservation = budgetWrite.then(() => reserveBudget(ctx.tabId, JSON.stringify(input).length));
     budgetWrite = reservation.catch(() => {}); await reservation;
-    const raw = await WORK.requestDraft(checked, key, input, A.instructions);
+    const raw = await WORK.requestDraft({ ...checked, reasoningEffort: '' }, key, input, A.instructions);
     await EXTERNAL.context(payload.snapshot);
     const current = await chrome.storage.local.get({ subtitleAssistConfig: null, subtitleAssistKey: '', relayConfig: null, mtApiKey: '' });
     if (JSON.stringify(current) !== JSON.stringify(s)) throw new Error('CONFIG_CHANGED');
@@ -160,6 +179,9 @@ async function saveConfig(payload) {
   if (!RELAY.LANGUAGES[payload.target] ||
     (payload.source !== '' && !RELAY.LANGUAGES[payload.source])) throw new Error('INVALID_LANGUAGE');
   const s = await readState();
+  const previousEpisodeWork = RELAY.workOptions(s.mtEpisodeWorkConfig || {});
+  const episodeWork = cfg.provider === 'relay' && payload.episodeWork !== undefined
+    ? RELAY.workOptions(payload.episodeWork) : previousEpisodeWork;
   const newKey = typeof payload.apiKey === 'string' ? payload.apiKey.trim() : '';
   if (newKey.length > 4096 || /\s/.test(newKey)) throw new Error('INVALID_KEY');
   const local = cfg.provider === 'local';
@@ -173,9 +195,11 @@ async function saveConfig(payload) {
     throw new Error('HOST_PERMISSION_REQUIRED');
   }
   const identity = value => JSON.stringify([
-    ...['provider', 'baseUrl', 'protocol', 'model'].map(k => value?.[k]), value?.glossary || {},
+    ...['provider', 'baseUrl', 'protocol', 'model'].map(k => value?.[k]),
+    value?.reasoningEffort || '', value?.quickServiceTier || '', value?.quickShortPrompt === true, value?.glossary || {},
   ]);
-  const changed = identity(s.relayConfig) !== identity(cfg) || (!local && !!newKey);
+  const changed = identity(s.relayConfig) !== identity(cfg) || (!local && !!newKey) ||
+    JSON.stringify(previousEpisodeWork) !== JSON.stringify(episodeWork);
   await chrome.storage.local.set({
     relayConfig: cfg, mtCloudConfig: local ? old : cfg, mtApiKey: key, mtProvider: cfg.provider, mtEnabled: payload.enabled === true,
     mtTarget: payload.target, mtSource: payload.source, mtBatchSize: cfg.batchSize, mtMaxChars: cfg.maxChars,
@@ -183,13 +207,14 @@ async function saveConfig(payload) {
     mtTranslationMode: cfg.translationMode,
     mtAutoTranslate: payload.autoTranslate === undefined ? s.mtAutoTranslate : payload.autoTranslate === true,
     mtWorkEnabled: payload.workEnabled === undefined ? s.mtWorkEnabled : payload.workEnabled === true,
+    mtEpisodeWorkConfig: episodeWork,
     mtConfigTag: changed || !s.mtConfigTag ? crypto.randomUUID() : s.mtConfigTag,
   });
   return getConfig();
 }
 async function setPublicSetting(payload) {
   const entry = SETTINGS.SCHEMA.find(e => e.key === payload?.key);
-  if (!entry || ['mtEnabled', 'mtProvider', 'mtConfigTag', 'mtBatchSize', 'mtMaxChars', 'mtConcurrency', 'mtTimeoutMs', 'mtTranslationMode', 'mtWorkEnabled'].includes(entry.key)) {
+  if (!entry || ['mtEnabled', 'mtProvider', 'mtConfigTag', 'mtBatchSize', 'mtMaxChars', 'mtConcurrency', 'mtTimeoutMs', 'mtTranslationMode', 'mtWorkEnabled', 'mtQuickDefault', 'mtEpisodeWork'].includes(entry.key)) {
     throw new Error('SETTING_NOT_ALLOWED');
   }
   const value = payload.value;
@@ -226,7 +251,7 @@ async function currentPlaybackSender(sender, expectedGuids = [], error = 'SENDER
   if (!guid || guid !== current?.guid || expectedGuids.some(value => value !== undefined && value !== guid)) {
     throw new Error(error);
   }
-  return { ...sender, url: current.url };
+  return { ...sender, url: current.url, episodeMeta: current.metadata };
 }
 function currentExternalSender(sender, payload) {
   return currentPlaybackSender(sender, [payload?.guid || ''], 'EXTERNAL_CONTEXT_EXPIRED');
@@ -235,12 +260,94 @@ async function workFor(s, payload, sender, check = true) {
   let record = null;
   if (s.mtWorkEnabled && s.mtProvider === 'relay') {
     const h = WORK.hint(payload?.workHint, episodeGuid(sender));
-    record = WORK.resolve(s.mtWorkProfiles || { profiles: [], bindings: {} }, h, payload?.target || s.mtTarget);
+    const target = payload?.target || s.mtTarget;
+    record = WORK.resolve(s.mtWorkProfiles || { profiles: [], bindings: {} }, h, target);
+    if (s.mtEpisodeWorkConfig?.enabled === true) {
+      const context = await episodeWorkFor(s, payload, sender, h, target, record, check);
+      if (check && (payload?.workToken || '') !== context.token) throw new Error('WORK_CHANGED');
+      return context;
+    }
   }
   const token = WORK.token(record);
   if (check && (payload?.workToken || '') !== token) throw new Error('WORK_CHANGED');
   return { record, token };
 }
+const EPISODE_WORK_CACHE = 'mtEpisodeWorkCache';
+function episodeModel(s, cfg, auto = false) {
+  const work = RELAY.workOptions(s.mtEpisodeWorkConfig || {});
+  return { ...cfg, model: work.model || cfg.model, reasoningEffort: work.reasoningEffort,
+    fast: Boolean(work.serviceTier), quickServiceTier: work.serviceTier,
+    timeoutMs: auto ? work.timeoutMs : cfg.timeoutMs };
+}
+async function episodeWorkFor(s, payload, sender, hint, target, base, check) {
+  const baseToken = WORK.token(base);
+  const fallback = { token: `episode:base:${baseToken}`,
+    record: base ? { ...base, context: '', tone: '' } : null, episodeStatus: 'fallback' };
+  // A translation that started on fallback must keep it for every batch and resume.
+  if (payload.workToken === fallback.token) return fallback;
+  const source = payload.source;
+  if (!RELAY.LANGUAGES[target] || !RELAY.LANGUAGES[source]) return fallback;
+  const scope = JSON.stringify([hint.guid, target, source, s.mtConfigTag, baseToken]);
+  const cache = (await chrome.storage.session.get(EPISODE_WORK_CACHE))[EPISODE_WORK_CACHE] || [];
+  const saved = cache.find(row => row.scope === scope && row.expires > Date.now());
+  if (saved) return saved.context;
+  if (check || payload.workToken !== undefined || !s.enabled || !s.mtEnabled || !s.mtApiKey ||
+      payload.configTag !== s.mtConfigTag) return fallback;
+  const samples = WORK.samples(payload.episodeSamples).slice(0, 32);
+  if (!samples.length) return fallback;
+  const pending = episodeWorkRequests.get(scope);
+  if (pending) return pending.promise;
+  const tabId = sender.tab.id;
+  if (episodeWorkRequests.size >= 3 || [...episodeWorkRequests.values()].some(request =>
+    request.tabId === tabId && request.guid === hint.guid)) {
+    return fallback;
+  }
+  const promise = (async () => {
+    const cfg = episodeModel(s, selectedConfig(s), true);
+    const meta = sender.episodeMeta;
+    const input = { task: 'anime-episode-context', title: base?.title || hint.title || String(meta?.title || '').slice(0, 200),
+      season: Number.isInteger(meta?.season) ? meta.season : null,
+      episode: Number.isInteger(meta?.episode) ? meta.episode : null,
+      source_language: source === 'ja-JP' ? 'en-US' : source, target_language: target, subtitle_samples: samples };
+    let context = fallback;
+    try {
+      if (!await chrome.permissions.contains({ origins: [RELAY.originPattern(cfg.baseUrl)] }) ||
+          await EXTERNAL.hasSelectionOrFollow(hint.guid, meta)) return fallback;
+      await currentPlaybackSender(sender, [hint.guid]);
+      const reservation = budgetWrite.then(async () => {
+        const latest = await readState();
+        if (latest.mtConfigTag !== s.mtConfigTag || !latest.enabled || !latest.mtEnabled || !latest.mtWorkEnabled) {
+          throw new Error('CONFIG_CHANGED');
+        }
+        return reserveBudget(tabId, JSON.stringify(input).length);
+      });
+      budgetWrite = reservation.catch(() => {});
+      await reservation;
+      const data = await self.CRSubFix.mtUtils.withTimeout(
+        WORK.generateEpisode(cfg, s.mtApiKey, input), cfg.timeoutMs, 'EPISODE_WORK_TIMEOUT');
+      if (data.context || data.tone || Object.keys(data.glossary).length) {
+        const revision = crypto.randomUUID();
+        context = { token: `episode:${revision}`, episodeStatus: 'ready', record: { ...data, key: hint.guid, revision,
+          aliases: base?.aliases || '', glossary: base?.glossary || {}, episodeTerms: data.glossary } };
+      }
+    } catch (_) { /* A failed optional analysis uses the episode fallback. */ }
+    if ((await readState()).mtConfigTag !== s.mtConfigTag) return fallback;
+    try {
+      const write = episodeWorkWrite.then(async () => {
+        const rows = (await chrome.storage.session.get(EPISODE_WORK_CACHE))[EPISODE_WORK_CACHE] || [];
+        const retained = rows.filter(row => row.scope !== scope && row.expires > Date.now()).slice(-39);
+        retained.push({ scope, context, expires: Date.now() + (context === fallback ? 5 * 60 * 1000 : 24 * 60 * 60 * 1000) });
+        await chrome.storage.session.set({ [EPISODE_WORK_CACHE]: retained });
+      });
+      episodeWorkWrite = write.catch(() => {});
+      await write;
+    } catch (_) { return fallback; }
+    return context;
+  })().finally(() => episodeWorkRequests.delete(scope));
+  episodeWorkRequests.set(scope, { promise, tabId, guid: hint.guid });
+  return promise;
+}
+let episodeWorkWrite = Promise.resolve();
 async function workSnapshot(key, required = false) {
   if (!key && !required) return null;
   if (typeof key !== 'string' || !/^[a-f0-9-]{36}$/.test(key)) throw new Error('WORK_CONTEXT_EXPIRED');
@@ -299,7 +406,7 @@ async function getWorks(payload) {
   const db = await WORK.read(chrome.storage.local);
   return { ok: true, snapshot, profiles: db.profiles, enabled: s.mtWorkEnabled,
     selected: snapshot ? WORK.resolve(db, snapshot.hint, snapshot.target)?.key || '' : '',
-    model: s.relayConfig?.model || '', target: snapshot?.target || s.mtTarget,
+    model: s.mtEpisodeWorkConfig?.model || s.relayConfig?.model || '', target: snapshot?.target || s.mtTarget,
     canGenerate: !!snapshot && isConfigured(s) && s.mtProvider === 'relay',
     globalGlossary: s.relayConfig?.provider === 'relay' ? s.relayConfig.glossary || {} : {} };
 }
@@ -382,7 +489,7 @@ async function lookupReference(payload) {
 async function generateWork(payload, organize = false) {
   const snapshot = await workSnapshot(payload?.snapshot, true);
   if (snapshot.subtitleState === 'loading') throw new Error('WORK_SUBTITLES_LOADING');
-  const s = await readState(), cfg = selectedConfig(s), tabId = snapshot.tabId;
+  const s = await readState(), cfg = episodeModel(s, selectedConfig(s)), tabId = snapshot.tabId;
   if (cfg.provider !== 'relay') throw new Error('STREAM_RELAY_ONLY');
   if (!s.mtApiKey) throw new Error('KEY_REQUIRED');
   if (!await chrome.permissions.contains({ origins: [RELAY.originPattern(cfg.baseUrl)] })) throw new Error('HOST_PERMISSION_REQUIRED');
@@ -456,6 +563,7 @@ async function handleTranslate(payload, sender, test = false, stream = null) {
   const s = await readState();
   if (reviewWriting) throw new Error('BUSY');
   const cfg = selectedConfig(s);
+  cfg.fast = !test && cfg.provider === 'relay' && payload?.fast === true;
   const requests = activeTabs.get(tabId) || new Set();
   const requestId = typeof payload?.requestId === 'string' && payload.requestId.length <= 100
     ? payload.requestId : 'legacy';
@@ -475,7 +583,8 @@ async function handleTranslate(payload, sender, test = false, stream = null) {
     if (!test) {
       ({ record } = await workFor(s, payload, sender));
       if (record) {
-        cfg.workContext = { title: record.title, aliases: record.aliases, context: record.context, tone: record.tone };
+        cfg.workContext = { title: record.title, aliases: record.aliases, context: record.context, tone: record.tone,
+          ...(record.episodeTerms ? { episode_analysis: true, suggested_terms: record.episodeTerms } : {}) };
         cfg.glossary = { ...cfg.glossary, ...record.glossary };
       }
     }
@@ -583,7 +692,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   const isTrusted = trusted(sender);
   const isContent = contentSender(sender);
   const known = [MSG.PUBLIC_SETTINGS, MSG.SET_PUBLIC_SETTING, MSG.SET_BADGE, MSG.MT_TRANSLATE,
-    MSG.MT_GET_CONFIG, MSG.MT_SAVE_CONFIG, MSG.MT_CLEAR_KEY, MSG.MT_TEST, MSG.MT_PROGRESS,
+    MSG.MT_GET_CONFIG, MSG.MT_LIST_MODELS, MSG.MT_SAVE_CONFIG, MSG.MT_CLEAR_KEY, MSG.MT_TEST, MSG.MT_PROGRESS,
     MSG.WORK_OPEN, MSG.WORK_CONTEXT, MSG.WORK_GET, MSG.WORK_SAVE, MSG.WORK_DELETE, MSG.WORK_GENERATE, MSG.WORK_LOOKUP, MSG.WORK_ORGANIZE,
     MSG.WORK_REVIEW_GET, MSG.WORK_REVIEW_SAVE, MSG.WORK_UPDATE, MSG.WORK_SNAPSHOT_GET,
     MSG.EXTERNAL_OPEN, MSG.EXTERNAL_RESTORE, MSG.EXTERNAL_SYNC, MSG.EXTERNAL_ACTIVE, MSG.EXTERNAL_FORGET, ...Object.keys(externalCommands)];
@@ -606,8 +715,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (isContent && msg.type === MSG.WORK_UPDATE) return updateWorkSnapshot(msg.payload, sender);
     if (isContent && msg.type === MSG.WORK_CONTEXT) {
       if (!episodeGuid(sender) || msg.payload?.guid !== episodeGuid(sender)) throw new Error('SENDER_NOT_ALLOWED');
-      const { token, record } = await workFor(await readState(), msg.payload, sender, false);
-      return { ok: true, token, title: record?.title || '' };
+      const { token, record, episodeStatus } = await workFor(await readState(), msg.payload, sender, false);
+      return { ok: true, token, title: record?.title || '', episodeStatus };
     }
     if (msg.type === MSG.MT_PROGRESS && isContent) {
       const p = msg.payload;
@@ -658,6 +767,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return run;
     }
     if (msg.type === MSG.MT_GET_CONFIG) return getConfig();
+    if (msg.type === MSG.MT_LIST_MODELS && sender.url?.split('?')[0] === chrome.runtime.getURL('translation.html')) {
+      return listModels(msg.payload);
+    }
     if (msg.type === MSG.MT_SAVE_CONFIG) {
       const run = configWrite.then(() => saveConfig(msg.payload));
       configWrite = run.catch(() => {});

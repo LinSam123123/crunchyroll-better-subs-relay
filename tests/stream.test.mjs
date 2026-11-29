@@ -45,15 +45,28 @@ test('Responses uses output deltas, ignores reasoning and done text, accepts com
     event({ type: 'response.output_text.delta', delta: JSON.stringify(translated[1]) }) +
     event({ type: 'response.completed', response: { status: 'completed' } });
   const seen = [];
-  await api().translate({ ...config, protocol: 'responses' }, 'key', items, 'en-US', 'zh-CN',
+  await api().translate({ ...config, protocol: 'responses', reasoningEffort: 'low', fast: true, quickServiceTier: 'priority' }, 'key', items, 'en-US', 'zh-CN',
     (id, text) => seen.push(id), { fetcher: async (_url, init) => {
       const body = JSON.parse(init.body);
       assert.equal(body.store, false);
       assert.equal(body.stream, true);
+      assert.deepEqual(body.reasoning, { effort: 'low' });
+      assert.equal(body.service_tier, 'priority');
       assert.match(body.instructions, /newline-delimited/);
       return response(frames);
     } });
   assert.deepEqual(seen, [0, 3]);
+});
+test('rejected fast tier is reported without a second stream request', async () => {
+  let calls = 0;
+  await assert.rejects(api().translate({ ...config, fast: true, quickServiceTier: 'fast' }, 'key', items,
+    'en-US', 'zh-CN', () => assert.fail('unexpected subtitle'), {
+      fetcher: async () => {
+        calls++;
+        return Response.json({ error: { param: 'service_tier' } }, { status: 400 });
+      },
+    }), { message: 'SERVICE_TIER_UNSUPPORTED' });
+  assert.equal(calls, 1);
 });
 test('complete cues arrive before final response and unterminated lines are not published early', async () => {
   let controller;

@@ -72,6 +72,80 @@ const request = (w, token = '', extra = {}) => ({
   texts: ['Hello'], source: 'en-US', target: 'zh-CN', provider: 'relay',
   configTag: w.app.local.mtConfigTag, workHint: hints, workToken: token, ...extra,
 });
+test('episode analysis chooses its own model and reuses only current-episode context', async () => {
+  let analysisCalls = 0;
+  const w = await setup('responses', async (_url, _init, input) => {
+    if (input.task === 'anime-episode-context') {
+      analysisCalls++;
+      return envelope(JSON.stringify({ context: input.subtitle_samples[0], tone: '',
+        glossary: { Kujo: 'old', Invented: 'discard' } }), 'responses');
+    }
+    return envelope('{"items":[{"id":"0","text":"Translated"}]}', 'responses');
+  });
+  await save(w);
+  const configResult = await w.app.send('MT_SAVE_CONFIG', savePayload({
+    apiKey: '', workEnabled: true, config: { ...config, protocol: 'responses', reasoningEffort: 'high' },
+    episodeWork: { enabled: true, model: 'analysis-model', reasoningEffort: 'low', serviceTier: 'priority', timeoutMs: 2000 },
+  }));
+  assert.equal(configResult.ok, true);
+  const get = (guid, sample, extra) => w.app.send('WORK_CONTEXT', {
+    guid, source: 'en-US', target: 'zh-CN', workHint: hints, configTag: w.app.local.mtConfigTag,
+    episodeSamples: [sample], ...extra,
+  }, w.app.content);
+  const [first, same] = await Promise.all([get('ABC', 'First meeting Kujo'), get('ABC', 'First meeting Kujo')]);
+  assert.equal(first.episodeStatus, 'ready');
+  assert.equal(same.token, first.token);
+  assert.equal(analysisCalls, 1);
+  assert.equal(w.network[0].body.model, 'analysis-model');
+  assert.deepEqual(w.network[0].body.reasoning, { effort: 'low' });
+  assert.equal(w.network[0].body.service_tier, 'priority');
+  assert.equal((await w.app.send('MT_TRANSLATE', request(w, first.token), w.app.content)).ok, true);
+  assert.equal(w.network[1].body.model, config.model);
+  assert.deepEqual(w.network[1].body.reasoning, { effort: 'high' });
+  assert.equal(w.network[1].body.service_tier, undefined);
+  assert.equal(w.network[1].input.work_context.context, 'First meeting Kujo');
+  assert.equal(w.network[1].input.work_context.episode_analysis, true);
+  assert.deepEqual(w.network[1].input.work_context.suggested_terms, { Kujo: 'old' });
+  assert.equal(w.network[1].input.glossary.Kujo, profile.glossary.Kujo);
+  assert.equal(w.network[1].input.glossary.Invented, undefined);
+  w.changePage('NEXT');
+  const next = await get('NEXT', 'A different scene');
+  assert.notEqual(next.token, first.token);
+  assert.equal((await w.app.send('MT_TRANSLATE', request(w, first.token), w.app.content)).error, 'WORK_CHANGED');
+  assert.equal((await w.app.send('MT_TRANSLATE', request(w, next.token), w.app.content)).ok, true);
+  assert.equal(w.network.at(-1).input.work_context.context, 'A different scene');
+  assert.equal(analysisCalls, 2);
+});
+test('analysis timeout falls back to confirmed terms and the master switch skips work entirely', async () => {
+  const w = await setup('chat-completions', async (_url, init, input) => {
+    if (input.task === 'anime-episode-context') {
+      assert.equal(init.signal.aborted, false);
+      throw new DOMException('Fixture timeout', 'TimeoutError');
+    }
+    return envelope('{"items":[{"id":"0","text":"Translated"}]}', 'chat-completions');
+  });
+  await save(w);
+  const saveConfig = workEnabled => w.app.send('MT_SAVE_CONFIG', savePayload({ apiKey: '', workEnabled,
+    episodeWork: { enabled: true, timeoutMs: 2000 } }));
+  const get = extra => w.app.send('WORK_CONTEXT', {
+    guid: 'ABC', source: 'en-US', target: 'zh-CN', workHint: hints, configTag: w.app.local.mtConfigTag,
+    episodeSamples: ['Current scene'], ...extra,
+  }, w.app.content);
+  assert.equal((await saveConfig(true)).ok, true);
+  const result = await get();
+  assert.equal(result.episodeStatus, 'fallback');
+  assert.equal((await get()).token, result.token);
+  assert.equal(w.network.length, 1);
+  assert.equal((await w.app.send('MT_TRANSLATE', request(w, result.token), w.app.content)).ok, true);
+  assert.equal(w.network.at(-1).input.work_context.context, '');
+  assert.equal(w.network.at(-1).input.work_context.tone, '');
+  assert.equal(w.network.at(-1).input.glossary.Kujo, profile.glossary.Kujo);
+  assert.equal((await saveConfig(false)).ok, true);
+  assert.equal((await get()).token, '');
+  assert.equal((await w.app.send('MT_TRANSLATE', request(w), w.app.content)).ok, true);
+  assert.equal(w.network.at(-1).input.work_context, undefined);
+  assert.equal(w.network.length, 3);
+});
 test('opening, reading and saving work profiles never call provider; drafts are not applied before confirmation', async () => {
   const w = await setup();
   assert.equal(w.network.length, 0);

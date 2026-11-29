@@ -520,10 +520,13 @@
     onWorkProfile:   ()       => openWorkProfile(),
     // One-click translate using the saved target/source (+ popup provider) — no
     // re-picking once you're comfortable with your choices.
-    onTranslate:     ()       => translateToTarget(),
+    onTranslate:     ()       => translateToTarget({ fast: isQuickDefault() }),
     getTranslateAction: () =>
       (!_translating && isMtEnabled() && isMtConfigured() && currentEp())
-        ? { label: '🌐 Translate' } : null,
+        ? { label: isQuickDefault() ? '⚡ Quick translate' : '🌐 Translate' } : null,
+    onAlternateTranslate: () => translateToTarget({ fast: !isQuickDefault() }),
+    getAlternateTranslateAction: () => getMtProvider() === 'relay' &&
+      (isQuickDefault() ? '🌐 Translate' : '⚡ Quick translate'),
     // The gear opens the settings panel to change target/source (persisted).
     onMtSettings:    ()       => openTranslatePanel(),
     getMtSettingsAction: () =>
@@ -1541,6 +1544,8 @@
 
   function mtErrorText(code) {
     const relayErrors = {
+      REASONING_EFFORT_UNSUPPORTED: 'This model rejected the reasoning effort. Try Provider default, or Low if the model requires reasoning.',
+      SERVICE_TIER_UNSUPPORTED: 'The provider rejected the speed tier. Check the relay settings or use Translate.',
       STREAM_NOT_SUPPORTED: 'The provider did not return an SSE stream. Check the protocol or select batch mode. No automatic resend.',
       STREAM_INVALID_JSONL: 'The model returned an invalid streaming subtitle record. Saved subtitles are retained; retry requests only missing items.',
       STREAM_FIRST_TIMEOUT: 'No translated text arrived within the timeout. The provider may have charged for this request.',
@@ -1732,6 +1737,7 @@
       _translateCancel = false;
       _translatePause = false;
       hideTranslateProgress();
+      if (typeof scheduleAutoTranslate === 'function') scheduleAutoTranslate();
     }
   }
   async function runTranslation(opts, hud) {
@@ -1743,15 +1749,13 @@
     }
     const target   = (opts && opts.target)   || getMtTarget();
     const provider = getMtProvider();
+    const fast = provider === 'relay' && (opts?.checkpoint?.fast ?? opts?.fast) === true;
     const configTag = SETTINGS.read(html, 'mtConfigTag');
     const workEnabled = SETTINGS.read(html, 'mtWorkEnabled') === true && provider === 'relay';
-    const workResult = workEnabled ? await rpc('work-context', { guid: ep.guid, target }) : { ok: true, token: '' };
-    if (!workResult?.ok) throw new Error(workResult?.error || 'WORK_CHANGED');
-    const workToken = workResult.token || '';
+    const episodeWork = workEnabled && SETTINGS.read(html, 'mtEpisodeWork') === true;
     const streaming = provider === 'relay' && SETTINGS.read(html, 'mtTranslationMode') === 'episode-stream';
     const checkpoint = opts?.checkpoint;
-    if (checkpoint && (checkpoint.ep !== ep || checkpoint.configTag !== configTag ||
-        (checkpoint.workToken || '') !== workToken || checkpoint.epoch !== mtProgressEpoch)) {
+    if (checkpoint && (checkpoint.ep !== ep || checkpoint.configTag !== configTag || checkpoint.epoch !== mtProgressEpoch)) {
       throw new Error('RESUME_CONTEXT_CHANGED');
     }
     const tLabel   = t(mtLangLabel(target));
@@ -1774,6 +1778,16 @@
     if (!cues || !cues.length) {
       throw new Error('SOURCE_SUBTITLES_UNAVAILABLE');
     }
+    if (episodeWork && !checkpoint) progress(0, 0, () => t('Preparing this episode’s translation context…'));
+    const workResult = workEnabled ? await rpc('work-context', {
+      guid: ep.guid, source, target, configTag,
+      ...(episodeWork && checkpoint ? { workToken: checkpoint.workToken } : {}),
+      ...(episodeWork && !checkpoint ? { episodeSamples: NS.mtUtils.episodeSamples(cues) } : {}),
+    }) : { ok: true, token: '' };
+    if (ep.disposed || _translateCancel) { hud.fade(); return; }
+    if (!workResult?.ok) throw new Error(workResult?.error || 'WORK_CHANGED');
+    const workToken = workResult.token || '';
+    if (checkpoint && (checkpoint.workToken || '') !== workToken) throw new Error('RESUME_CONTEXT_CHANGED');
 
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const TUNE  = mtTuning(provider);
@@ -1787,7 +1801,8 @@
     const nDlg = texts.length;                                   // dialogue / signs split point
     if (signParse && signParse.texts.length) texts.push(...signParse.texts);
     const out   = new Array(texts.length);
-    const hash = await self.CRSubFix.mtUtils.fingerprint(cues, workToken ? `${signsBase || ''}\nwork:${workToken}` : signsBase);
+    const reference = workToken ? `${signsBase || ''}\nwork:${workToken}` : signsBase;
+    const hash = await self.CRSubFix.mtUtils.fingerprint(cues, fast ? `${reference || ''}\nmode:fast` : reference);
     const id = mtId(target, provider, configTag, source, hash);
     const stopped = () => {
       if (ep.disposed || _translateCancel) return true;
@@ -1800,7 +1815,7 @@
 
     // Resume any saved partial progress for this exact (guid,source,target,provider).
     const partKey = mtPartialKey(ep.guid, source, target, provider, configTag, hash);
-    const cachePayload = { key: partKey, guid: ep.guid, configTag, total: texts.length, workToken, target };
+    const cachePayload = { key: partKey, guid: ep.guid, configTag, total: texts.length, workToken, target, source };
     const stored = checkpoint && !streaming ? null : await rpc('progress', { ...cachePayload, action: 'get' });
     if ((!checkpoint || streaming) && !stored?.ok) throw new Error(stored?.error === 'WORK_CHANGED' ? 'WORK_CHANGED' : 'CACHE_UNAVAILABLE');
     const completedSource = ep.getCustomSource(id);
@@ -1840,7 +1855,7 @@
       else {
         const time = videoEl?.currentTime || 0;
         todo.sort((a, b) => NS.mtUtils.priority([a], cues, time) - NS.mtUtils.priority([b], cues, time));
-        const first = Math.min(15, TUNE.batch);
+        const first = Math.min(fast ? 5 : 15, TUNE.batch);
         batches = [
           ...NS.mtUtils.batches(texts, todo.slice(0, first), first, TUNE.maxChars),
           ...NS.mtUtils.batches(texts, todo.slice(first), TUNE.batch, TUNE.maxChars),
@@ -1853,7 +1868,7 @@
              `rateWait=${TUNE.rateWait}ms retries=${TUNE.retries} cues=${cues.length} signs=${signParse ? signParse.texts.length : 0} resumed=${resumed} todo=${todo.length}`);
 
     let done = resumed;
-    const resume = { ep, configTag, workToken, fetched: { cues: cues.map(c => ({ ...c })), rawText: fetched.rawText },
+    const resume = { ep, configTag, workToken, fast, fetched: { cues: cues.map(c => ({ ...c })), rawText: fetched.rawText },
       baseRawAss, signsBase, signParse, out, persisted, epoch: mtProgressEpoch };
     hud.setResume(() => translateToTarget({ target, provider, source, batchSize: TUNE.batch, checkpoint: resume }));
     const initialSource = ep.activeSource();
@@ -1894,7 +1909,10 @@
     }
     function coverageLabel() {
       const until = NS.mtUtils.coverage(cues, out, videoEl?.currentTime || 0);
-      return t('Ready through {time}', { time: `${Math.floor(until / 60)}:${String(Math.floor(until % 60)).padStart(2, '0')}` });
+      const ready = t('Ready through {time}', { time: `${Math.floor(until / 60)}:${String(Math.floor(until % 60)).padStart(2, '0')}` });
+      if (workResult.episodeStatus === 'fallback') return `${ready} · ${t('Episode analysis unavailable')}`;
+      if (workResult.episodeStatus === 'ready') return `${ready} · ${t('Episode context in use')}`;
+      return ready;
     }
     // Persist legacy/page-only results before new paid work, in bounded patches.
     if (!persisted && resumed) {
@@ -1930,7 +1948,7 @@
         const result = await rpcStream({
           items: todo.map(i => ({ id: String(i), text: texts[i] })),
           timings: todo.map(i => i < nDlg ? { start: cues[i].start, end: cues[i].end } : null),
-          source, target, provider, configTag, workToken, requestId: runId, cache: cachePayload,
+          source, target, provider, configTag, workToken, fast, requestId: runId, cache: cachePayload,
         }, (index, text) => {
           if (stopped()) return;
           if (!expected.has(index) || out[index] != null) throw new Error('INVALID_ITEM_ID');
@@ -1964,7 +1982,7 @@
         send: (idxs, batchId, attempt) => {
           progress(done, texts.length, () => attempt ? `${t('Retry {attempt} (1 request at a time)', { attempt })}; ${coverageLabel()}` :
             `${t('Translating {source}', { source: sLabel })}; ${coverageLabel()}; ${progressLabel()}`);
-          return rpc('translate', { texts: idxs.map(i => texts[i]), source, target, provider, configTag, workToken,
+          return rpc('translate', { texts: idxs.map(i => texts[i]), source, target, provider, configTag, workToken, fast,
             cache: cachePayload, indices: idxs, timings: idxs.map(i => i < nDlg ? { start: cues[i].start, end: cues[i].end } : null),
             requestId: `${runId}:${batchId}` }, TUNE.timeout);
         },
@@ -2146,7 +2164,7 @@
     panel.querySelector('[data-row="from"]').appendChild(fromSel);
 
     const cancelB = syncBtn('Done');
-    const goB     = syncBtn('Translate', true);
+    const goB     = syncBtn(isQuickDefault() ? '⚡ Quick translate' : 'Translate', true);
     panel.querySelector('[data-row="foot"]').append(cancelB, goB);
     NS.i18n?.localize(panel);
     cancelB.addEventListener('click', closeTranslatePanel);
@@ -2154,7 +2172,7 @@
       setMtPref('target', toSel.value);
       setMtPref('source', fromSel.value);
       closeTranslatePanel();
-      translateToTarget({ target: toSel.value, source: fromSel.value || null }).catch(() => {});
+      translateToTarget({ target: toSel.value, source: fromSel.value || null, fast: isQuickDefault() }).catch(() => {});
     });
 
     const mountTarget = document.fullscreenElement ?? videoEl.parentElement ?? document.body;
@@ -2684,6 +2702,7 @@
     ['it-IT', 'Italiano'], ['ru-RU', 'Русский'],
   ];
   const getMtProvider = () => SETTINGS.read(html, 'mtProvider') || 'relay';
+  const isQuickDefault = () => getMtProvider() === 'relay' && SETTINGS.read(html, 'mtQuickDefault') === true;
   const MT_PROVIDER_LABELS = { deepl: 'DeepL', relay: 'Custom Relay', local: 'Browser Local' };
   // Provider identity keeps local and cloud translation tracks separate.
   const mtId = (target, provider, tag, source, hash) => `custom:mt:relay1:${target}:${provider}:${tag}:${source}:${hash}`;
@@ -3208,7 +3227,10 @@
 
   function maybeStartAutoTranslate(ep = currentEp()) {
     if (!ep || ep.disposed || ep !== currentEp()) return;
-    if (!isEnabled() || !isMtEnabled() || !isMtConfigured() || !isMtAutoTranslate()) return;
+    if (!isEnabled() || !isMtEnabled() || !isMtConfigured()) return;
+    const autoTranslate = isMtAutoTranslate();
+    if (!autoTranslate && !(getMtProvider() === 'relay' && SETTINGS.read(html, 'mtWorkEnabled') === true &&
+        SETTINGS.read(html, 'mtEpisodeWork') === true)) return;
     if (_translating || ep._autoTranslateHandled) return;
     if ((ep.listCustomSources?.() ?? []).some(s => s.kind === 'external' || s.kind === 'local' || s.kind === 'mt')) {
       ep._autoTranslateHandled = true;
@@ -3228,6 +3250,7 @@
     const target = getMtTarget();
     const officialTarget = resolveOfficialTargetLocale(ep, target);
     if (officialTarget) {
+      if (!autoTranslate) return;
       ep._autoTranslateHandled = true;
       ep._autoTranslatedTarget = target;
       if (ep.activeSource() !== officialTarget || !overlayActive) selectSource(officialTarget);
@@ -3244,6 +3267,21 @@
       return;
     }
     if (typeof document !== 'undefined' && !document.getElementById(BTN_ID)) return;
+    if (!autoTranslate) {
+      const configTag = SETTINGS.read(html, 'mtConfigTag');
+      const scope = JSON.stringify([configTag, source, target]);
+      if (ep._episodeWorkPrefetch === scope) return;
+      ep._episodeWorkPrefetch = scope;
+      const revision = externalChoiceRevision;
+      NS.mtUtils.withTimeout(fetchCuesForLocale(ep, source), 20000, 'SUBTITLE_FETCH_TIMEOUT').then(result => {
+        if (ep.disposed || ep !== currentEp() || _translating || revision !== externalChoiceRevision ||
+            SETTINGS.read(html, 'mtConfigTag') !== configTag || target !== getMtTarget() ||
+            source !== pickMtSourceLocale(ep, target)) return;
+        const episodeSamples = NS.mtUtils.episodeSamples(result?.cues || []);
+        if (episodeSamples.length) return rpc('work-context', { guid: ep.guid, source, target, configTag, episodeSamples });
+      }).catch(() => {});
+      return;
+    }
     ep._autoTranslateHandled = true;
     ep._autoTranslatedTarget = target;
     log.info(`Auto-translating (no external subtitles): source=${source} target=${target}`);

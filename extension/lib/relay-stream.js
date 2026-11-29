@@ -19,7 +19,7 @@
   }
   function body(cfg, items, source, target) {
     const request = NS.relay.body(cfg, [], source, target);
-    const instructions = NS.relay.DIALOGUE_RULES + NS.relay.targetRules(target) +
+    const instructions = NS.relay.dialogueRules(cfg) + NS.relay.targetRules(target) +
       ' Use the supplied glossary consistently. Input items belong to one episode; read them together for context. ' +
       'Output only newline-delimited JSON (JSONL), one compact object per line: {"id":"input id","text":"translation"}. ' +
       'Escape newlines within text as \\n. No markdown, arrays, wrappers, or commentary. ' +
@@ -111,7 +111,9 @@
       }
       let payload;
       try { payload = JSON.parse(data); } catch (_) { fail('INVALID_RESPONSE'); }
-      if (payload.error || payload.type === 'error' || payload.type === 'response.failed') fail('STREAM_PROVIDER_ERROR');
+      if (payload.error || payload.type === 'error' || payload.type === 'response.failed') {
+        fail(NS.relay.optionError(payload.error ?? payload.response?.error ?? payload, cfg) || 'STREAM_PROVIDER_ERROR');
+      }
       if (cfg.protocol === 'responses') {
         if (payload.type === 'response.output_text.delta') await textDelta(payload.delta);
         else if (payload.type === 'response.refusal.delta') fail('INVALID_RESPONSE');
@@ -141,7 +143,7 @@
           method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json', Accept: 'text/event-stream' },
           body: JSON.stringify(body(cfg, items, source, target)), credentials: 'omit', redirect: 'error', signal: controller.signal,
         }), aborted]);
-      if (!response.ok) fail(`HTTP_${response.status}`);
+      await Promise.race([NS.relay.checkResponse(response, cfg), aborted]);
       if (!response.headers?.get('content-type')?.toLowerCase().includes('text/event-stream') || !response.body) {
         fail('STREAM_NOT_SUPPORTED');
       }

@@ -25,6 +25,8 @@ const manifest = JSON.parse(await readFile(manifestFile, 'utf8'));
 manifest.host_permissions = ['http://127.0.0.1/*', 'https://api.bgm.tv/*'];
 await writeFile(manifestFile, JSON.stringify(manifest));
 const requests = [];
+const modelRequests = [];
+let modelListStatus = 200;
 const lookupRequests = [];
 let lookupStatus = 200;
 let statusCode = 200;
@@ -37,6 +39,13 @@ let activeRequests = 0, peakRequests = 0;
 const server = http.createServer(async (req, res) => {
   let raw = '';
   for await (const chunk of req) raw += chunk;
+  if (req.url === '/v1/models' && req.method === 'GET') {
+    modelRequests.push(req.headers.authorization);
+    res.setHeader('Content-Type', 'application/json');
+    res.statusCode = modelListStatus;
+    if (modelListStatus !== 200) return res.end('{}');
+    return res.end(JSON.stringify({ data: [{ id: 'mock-subtitle-model' }, { id: 'mock-faster-model' }] }));
+  }
   if (req.url.startsWith('/lookup/')) {
     lookupRequests.push({ url: req.url, headers: req.headers, body: raw ? JSON.parse(raw) : null });
     res.setHeader('Content-Type', 'application/json');
@@ -63,6 +72,13 @@ const server = http.createServer(async (req, res) => {
   res.statusCode = statusCode;
   if (statusCode !== 200) return res.end('{"error":"test"}');
   const payload = JSON.parse(req.url.endsWith('/responses') ? body.input : body.messages[1].content);
+  if (payload.task === 'anime-episode-context') {
+    if (payload.episode === 32) await new Promise(resolve => setTimeout(resolve, 2600));
+    const text = JSON.stringify({ context: `Context for episode ${payload.episode}`, tone: '', glossary: {} });
+    return res.end(JSON.stringify(req.url.endsWith('/responses')
+      ? { status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text }] }] }
+      : { choices: [{ finish_reason: 'stop', message: { content: text } }] }));
+  }
   if (payload.task === 'anime-reference-organize') {
     const text = JSON.stringify({ context: '仅根据开头字幕整理的同学关系。', tone: '轻松自然，依场景调整。',
       terms: [
@@ -140,8 +156,25 @@ try {
   await page.goto(`chrome-extension://${extensionId}/translation.html`);
   await page.waitForFunction(() => !document.getElementById('fields').disabled);
   await page.locator('#baseUrl').fill(baseUrl);
-  await page.locator('#model').fill('mock-subtitle-model');
   await page.locator('#apiKey').fill('test-key-not-real');
+  await page.locator('#loadModels').click();
+  await page.waitForFunction(() => !document.getElementById('modelChoice').hidden ||
+    document.getElementById('modelStatus').dataset.error === 'true', null, { timeout: 6000 });
+  assert.equal(await page.locator('#modelChoice').isVisible(), true, await page.locator('#modelStatus').textContent());
+  await page.locator('#modelChoice').selectOption('mock-subtitle-model');
+  assert.equal(await page.locator('#model').inputValue(), 'mock-subtitle-model');
+  assert.deepEqual(modelRequests, ['Bearer test-key-not-real']);
+  assert.equal(requests.length, 0);
+  modelListStatus = 404;
+  await page.locator('#loadModels').click();
+  await page.waitForFunction(() => document.getElementById('modelStatus').textContent.includes('手动填写模型 ID'));
+  assert.equal(await page.locator('#modelChoice').isHidden(), true);
+  assert.equal(await page.locator('#model').isEditable(), true);
+  assert.equal(await page.locator('#model').inputValue(), 'mock-subtitle-model');
+  modelListStatus = 200;
+  assert.equal(await page.locator('#quickDefault').isChecked(), false);
+  assert.equal(await page.locator('#quickShortPrompt').isChecked(), false);
+  await page.locator('#quickDefault').check();
   await page.locator('#enabled').check();
   assert.equal(await page.locator('#autoTranslate').isChecked(), false);
   await page.locator('#autoTranslate').check();
@@ -150,6 +183,8 @@ try {
   await page.reload();
   await page.waitForFunction(() => !document.getElementById('fields').disabled);
   assert.equal(await page.locator('#autoTranslate').isChecked(), true);
+  assert.equal(await page.locator('#quickDefault').isChecked(), true);
+  await page.locator('#quickDefault').uncheck();
   await page.locator('#autoTranslate').uncheck();
   await page.locator('#save').click();
   await page.waitForFunction(() => document.getElementById('status').textContent === '已保存。');
@@ -162,12 +197,14 @@ try {
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await page.screenshot({ path: path.join(artifacts, 'translation-mobile.png'), fullPage: true });
   await page.locator('#protocol').selectOption('responses');
+  await page.locator('#reasoningEffort').selectOption('low');
   assert.equal(await page.locator('#test').isDisabled(), true);
   await page.locator('#save').click();
   await page.waitForFunction(() => document.getElementById('status').textContent === '已保存。');
   await page.locator('#test').click();
   await page.waitForFunction(() => document.getElementById('status').textContent.includes('连接成功'));
   assert.equal(requests.at(-1).url, '/v1/responses');
+  assert.deepEqual(requests.at(-1).body.reasoning, { effort: 'low' });
   statusCode = 401;
   await page.locator('#test').click();
   await page.waitForFunction(() => document.getElementById('status').dataset.error === 'true');
@@ -717,7 +754,7 @@ try {
   await work.locator('#review-refresh').click();
   await work.waitForFunction(() => document.getElementById('review-status').textContent.includes('实际提交请求'));
   await work.locator('#review-runs').selectOption({ index: 0 });
-  await work.locator('#review-details summary').click();
+  assert.equal(await work.locator('#review-details').isVisible(), true);
   assert.match(await work.locator('#review-profile').textContent(), /模拟学园/);
   assert.equal(JSON.parse(await work.locator('#review-glossary').textContent()).Yuki, '有希');
   assert.equal(JSON.parse(await work.locator('#review-glossary').textContent()).First, '第一');
@@ -850,6 +887,147 @@ try {
   await watch.getByText('こんにちは。First subtitle.', { exact: true }).waitFor();
   assert.ok(await watch.evaluate(() => window.CRSubFix.episode.current().listCustomSources().some(s => s.kind === 'mt' && s.lang === 'ja-JP')));
   await watch.screenshot({ path: path.join(artifacts, 'japanese-mt-player.png') });
+  await page.locator('#quickServiceTier').selectOption('fast');
+  await page.locator('#quickDefault').check();
+  await page.locator('#save').click();
+  await page.waitForFunction(() => document.getElementById('status').textContent === '已保存。');
+  await watch.waitForFunction(() => document.documentElement.getAttribute('data-cr-mt-quick') === 'true');
+  const beforeQuick = requests.length;
+  await watch.locator('#cr-bsub-menu-btn').click();
+  await (await uiText(watch, 'Quick translate')).click();
+  await watch.waitForFunction(() => {
+    const tracks = window.CRSubFix.episode.current().listCustomSources();
+    return tracks.filter(track => track.kind === 'mt' && !track.incomplete).length === 2;
+  });
+  assert.equal(requests.length, beforeQuick + 1);
+  assert.equal(requests.at(-1).body.service_tier, 'fast');
+  assert.equal(japaneseBody.service_tier, undefined);
+  assert.equal(requests.at(-1).body.instructions || requests.at(-1).body.messages[0].content,
+    japaneseBody.instructions || japaneseBody.messages[0].content);
+  await watch.locator('#cr-bsub-menu-btn').click();
+  await (await uiText(watch, '🌐 Translate')).click();
+  await watch.waitForFunction(() => window.CRSubFix.episode.current().listCustomSources()
+    .filter(track => track.kind === 'mt' && !track.incomplete).length === 3);
+  assert.equal(requests.length, beforeQuick + 2);
+  assert.equal(requests.at(-1).body.service_tier, undefined);
+  await page.locator('#quickShortPrompt').check();
+  await page.locator('#quickServiceTier').selectOption('priority');
+  await page.locator('#save').click();
+  await page.waitForFunction(() => document.getElementById('status').textContent === '已保存。');
+  await page.reload();
+  await page.waitForFunction(() => !document.getElementById('fields').disabled);
+  assert.equal(await page.locator('#quickShortPrompt').isChecked(), true);
+  assert.equal(await page.locator('#quickServiceTier').inputValue(), 'priority');
+  await watch.locator('#cr-bsub-menu-btn').click();
+  await (await uiText(watch, 'Quick translate')).click();
+  await watch.waitForFunction(() => window.CRSubFix.episode.current().listCustomSources()
+    .filter(track => track.kind === 'mt' && !track.incomplete).length === 4);
+  const compact = requests.at(-1).body;
+  assert.equal(compact.service_tier, 'priority');
+  assert.ok((compact.instructions || compact.messages[0].content).length <
+    (japaneseBody.instructions || japaneseBody.messages[0].content).length);
+  await watch.locator('#cr-bsub-menu-btn').click();
+  await (await uiText(watch, '🌐 Translate')).click();
+  await watch.waitForFunction(() => window.CRSubFix.episode.current().listCustomSources()
+    .filter(track => track.kind === 'mt' && !track.incomplete).length === 5);
+  const regular = requests.at(-1).body;
+  assert.equal(regular.service_tier, undefined);
+  assert.equal(regular.instructions || regular.messages[0].content,
+    japaneseBody.instructions || japaneseBody.messages[0].content);
+  await page.locator('#quickDefault').uncheck();
+  await page.locator('#protocol').selectOption('responses');
+  await page.locator('#reasoningEffort').selectOption('low');
+  await page.locator('#target').selectOption('zh-CN');
+  await page.locator('#source').selectOption('en-US');
+  await page.locator('#workEnabled').check();
+  await page.locator('#episodeWork').check();
+  await page.locator('#workModel').fill('mock-episode-analysis');
+  await page.locator('#workReasoning').selectOption('minimal');
+  await page.locator('#workTier').selectOption('priority');
+  await page.locator('#workTimeout').fill('2');
+  await page.locator('#save').click();
+  await page.waitForFunction(() => document.getElementById('status').textContent === '已保存。');
+  await page.reload();
+  await page.waitForFunction(() => !document.getElementById('fields').disabled);
+  assert.equal(await page.locator('#episodeWork').isChecked(), true);
+  assert.equal(await page.locator('#workModel').inputValue(), 'mock-episode-analysis');
+  assert.equal(await page.locator('#workReasoning').inputValue(), 'minimal');
+  assert.equal(await page.locator('#workTier').inputValue(), 'priority');
+  assert.equal(await page.locator('#workTimeout').inputValue(), '2');
+  const requestsSince = index => requests.slice(index).map(({ body }) => ({
+    body, input: JSON.parse(body.input || body.messages[1].content),
+  }));
+  async function expectRequestCount(count) {
+    const deadline = Date.now() + 8000;
+    while (requests.length < count && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal(requests.length, count);
+  }
+  async function episodeWithMetadata(number) {
+    const guid = `ANALYSIS${number}`;
+    await watch.evaluate(({ guid, number }) => {
+      document.getElementById('qa-episode')?.remove();
+      const script = document.createElement('script');
+      script.id = 'qa-episode';
+      script.type = 'application/ld+json';
+      script.textContent = JSON.stringify({ '@type': 'TVEpisode', url: `/watch/${guid}/offline`,
+        episodeNumber: number, partOfSeason: { seasonNumber: 1 },
+        partOfSeries: { url: '/series/ANALYSIS-SHOW/offline', name: 'Episode Analysis Fixture' } });
+      document.head.append(script);
+      history.pushState({}, '', `/watch/${guid}/offline`);
+    }, { guid, number });
+    await watch.waitForFunction(guid => window.CRSubFix.episode.current()?.guid === guid, guid);
+    await seedPlayer();
+    await watch.evaluate(text => {
+      const ep = window.CRSubFix.episode.current();
+      ep.setCachedRawText('https://www.crunchyroll.com/offline-test.vtt', text);
+      const root = document.documentElement;
+      const attribute = 'data-cr-mt-episode-work';
+      root.setAttribute(attribute, root.getAttribute(attribute));
+    }, sourceVtt);
+  }
+  const beforeEpisodeWork = requests.length;
+  await episodeWithMetadata(31);
+  await expectRequestCount(beforeEpisodeWork + 1);
+  const [prefetch] = requestsSince(beforeEpisodeWork);
+  assert.equal(prefetch.input.task, 'anime-episode-context');
+  assert.equal(prefetch.input.episode, 31);
+  assert.equal(prefetch.body.model, 'mock-episode-analysis');
+  assert.deepEqual(prefetch.body.reasoning, { effort: 'minimal' });
+  assert.equal(prefetch.body.service_tier, 'priority');
+  await runStream();
+  await watch.locator('#cr-bsub-progress[data-state="complete"]').waitFor();
+  assert.equal(requests.length, beforeEpisodeWork + 2);
+  const [, analyzedTranslation] = requestsSince(beforeEpisodeWork);
+  assert.equal(analyzedTranslation.input.work_context.context, 'Context for episode 31');
+  assert.equal(analyzedTranslation.body.model, 'mock-subtitle-model');
+  assert.deepEqual(analyzedTranslation.body.reasoning, { effort: 'low' });
+  assert.equal(analyzedTranslation.body.service_tier, undefined);
+  await watch.locator('#cr-bsub-menu-btn').click();
+  await (await uiText(watch, 'Manage')).click();
+  const episodeWorkOpened = browser.waitForEvent('page');
+  await watch.getByText('作品资料…', { exact: true }).click();
+  const episodeWorkPage = await episodeWorkOpened;
+  await episodeWorkPage.locator('#review-context').waitFor();
+  assert.equal(await episodeWorkPage.locator('#review-context').textContent(), 'Context for episode 31');
+  assert.match(await episodeWorkPage.locator('#episode-reference-status').textContent(), /ANALYSIS31.*本集自动分析/);
+  assert.equal(await episodeWorkPage.locator('#context').inputValue(), '');
+  await page.locator('#autoTranslate').check();
+  await page.locator('#save').click();
+  await page.waitForFunction(() => document.getElementById('status').textContent === '已保存。');
+  const beforeSlowEpisodeWork = requests.length;
+  await episodeWithMetadata(32);
+  await expectRequestCount(beforeSlowEpisodeWork + 2);
+  await watch.locator('#cr-bsub-progress[data-state="complete"]').waitFor();
+  const [slow, fallback] = requestsSince(beforeSlowEpisodeWork);
+  assert.equal(slow.input.task, 'anime-episode-context');
+  assert.equal(slow.input.episode, 32);
+  assert.equal(fallback.input.work_context, undefined);
+  assert.equal(requests.length, beforeSlowEpisodeWork + 2);
+  await episodeWorkPage.locator('#review-refresh').click();
+  await episodeWorkPage.waitForFunction(() => document.getElementById('episode-reference-status').dataset.error === 'true');
+  assert.equal(await episodeWorkPage.locator('#review-details').isHidden(), true);
+  await episodeWorkPage.close();
+  assert.equal(requests.length, beforeSlowEpisodeWork + 2);
   await page.locator('#clear').click();
   await page.waitForFunction(() => document.getElementById('status').textContent.includes('密钥已删除'));
   await watch.waitForFunction(() => document.documentElement.getAttribute('data-cr-mt-configured') === 'false');
@@ -892,6 +1070,10 @@ try {
     'actual request audit and glossary origins, local coverage, conflict warnings, single-cue correction updates playback/export and survives reload without paid requests',
     'work editor opens before an eight-second subtitle fetch; background sample arrival preserves draft edits and never calls the relay',
     'Japanese MT reuses the existing SSE engine; legacy Japanese-audio slot is correctly treated as English source and renders Japanese target',
+    'Quick translate default, separate regular action, and fast tier with the full prompt in the player',
+    'Model list selection and manual model ID remain usable when discovery returns 404',
+    'Priority tier and optional short prompt persist and only apply to Quick translate',
+    'Episode analysis prefetches on a manual SPA transition, uses independent model settings, and falls back on timeout during auto-translation',
   ], network: 'localhost mock only; no real account or paid API', screenshots: [
     'translation-desktop.png', 'translation-mobile.png', 'popup.png',
     'player-translating.png', 'player-translated.png', 'player-error.png', 'player-progressive.png', 'translation-details.png',
@@ -911,6 +1093,7 @@ try {
   for (const page of browser?.pages() || []) {
     console.log(JSON.stringify(await page.evaluate(() => ({
       path: location.pathname, status: document.getElementById('status')?.textContent,
+      modelStatus: document.getElementById('modelStatus')?.textContent,
       translationState: document.getElementById('cr-bsub-progress')?.dataset.state,
       translationError: document.getElementById('cr-bsub-translation-hud')?.textContent,
     })).catch(() => ({}))));

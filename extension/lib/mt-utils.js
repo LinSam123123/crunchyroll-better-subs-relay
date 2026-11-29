@@ -7,6 +7,16 @@
     const hash = await crypto.subtle.digest('SHA-256', bytes);
     return Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('');
   }
+  function episodeSamples(cues) {
+    const samples = [], opening = Math.min(8, cues.length);
+    for (let i = 0; i < opening; i++) samples.push(cues[i].text.slice(0, 240));
+    const spread = Math.min(24, cues.length - opening);
+    for (let i = 0; i < spread; i++) {
+      const index = opening + Math.floor(i * (cues.length - opening) / spread);
+      samples.push(cues[index].text.slice(0, 240));
+    }
+    return samples;
+  }
   function batches(texts, todo, count, maxChars) {
     const result = [];
     let batch = [], chars = 0;
@@ -101,5 +111,5 @@
     } finally { clearTimeout(timer); }
   }
   self.CRSubFix = self.CRSubFix || {};
-  self.CRSubFix.mtUtils = { fingerprint, batches, plainText, retryable, splittable, priority, coverage, runBatches, withTimeout };
+  self.CRSubFix.mtUtils = { fingerprint, episodeSamples, batches, plainText, retryable, splittable, priority, coverage, runBatches, withTimeout };
 })();

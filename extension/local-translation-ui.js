@@ -79,6 +79,9 @@
     const cloud = savedState?.cloudConfig;
     if (cloud && el('provider').value === cloud.provider) {
       for (const id of ['baseUrl', 'protocol', 'model', 'batchSize', 'maxChars', 'concurrency', 'translationMode']) el(id).value = cloud[id];
+      for (const id of ['reasoningEffort', 'quickServiceTier']) el(id).value = cloud[id] || '';
+      el('quickDefault').checked = cloud.quickDefault === true;
+      el('quickShortPrompt').checked = cloud.quickShortPrompt === true;
       el('timeout').value = cloud.timeoutMs / 1000;
       el('glossary').value = JSON.stringify(cloud.glossary || {}, null, 2);
       providerVisibility();

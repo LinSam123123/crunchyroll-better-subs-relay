@@ -26,6 +26,12 @@ input:focus, select:focus, button:focus-visible { outline: 2px solid #70d5ad; ou
 .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
 .limits { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .grid label { margin-top: 12px; }
+.model-controls { display: flex; flex-wrap: wrap; gap: 8px; }
+.model-controls input { flex: 1 1 200px; }
+.model-controls button { max-width: 100%; overflow-wrap: anywhere; }
+#modelChoice { margin-bottom: 2px; }
+#modelStatus, .field-note { margin: 8px 0 0; color: #a7c9bd; overflow-wrap: anywhere; }
+#modelStatus[data-error="true"] { color: #ffb59f; }
 .actions { display: flex; flex-wrap: wrap; gap: 10px; }
 button { min-height: 42px; max-width: 100%; min-width: 0; overflow-wrap: anywhere; border: 1px solid #697e7b; background: transparent; border-radius: 5px; color: #e1ecea; padding: 9px 18px; cursor: pointer; }
 button:hover { background: #2c3735; }

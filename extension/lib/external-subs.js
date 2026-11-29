@@ -561,6 +561,14 @@
         return { ok: true, record: null, hasFollowRule: true, followError: code };
       } finally { await chrome.storage.session.remove(`externalSnapshot:${snapshot}`); }
     }
+    async function hasSelectionOrFollow(guid, metadata) {
+      const db = await read();
+      if (db.selections[guid] && db.selections[guid].active !== false) return true;
+      const M = self.CRSubFix.episodeMetadata;
+      const meta = M.reconcile(M.validate(metadata, guid), db.identities[guid]);
+      return Object.values(db.followRules || {}).some(rule =>
+        !meta.seriesId || (rule.seriesId === meta.seriesId && (meta.season == null || rule.season === meta.season)));
+    }
     async function restore(guid, metadata, sender) {
       if (!validGuid(guid)) fail('SENDER_NOT_ALLOWED');
       const db = await read(), selected = db.selections[guid];
@@ -628,7 +636,7 @@
       return { ok: true };
     }
     return { open, get, saveKey, removeKey, setHttpDownloads, clearFollow, search, details, openDownload, preview, captureTime, apply, restore, updateSync, setActive, forget,
-      context, collection, names,
+      context, collection, names, hasSelectionOrFollow,
       quota: async requestedSource => {
         if (sourceOf({ source: requestedSource }) === 'jimaku') {
           return { ok: true, source: 'jimaku', rate: (await chrome.storage.local.get('jimakuRate')).jimakuRate || null };

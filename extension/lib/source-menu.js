@@ -54,7 +54,7 @@
     onSelectLocale, onTurnOff,
     onSelectCustom, onLoadFile, onRemoveCustom, onAdjustSync, onExport,
     onAdjustTiming, getAdjustTimingAction,
-    onTranslate, getTranslateAction, onClearMt, getClearMtAction,
+    onTranslate, getTranslateAction, onAlternateTranslate, getAlternateTranslateAction, onClearMt, getClearMtAction,
     onCancelTranslate, getCancelAction, onMtSettings, getMtSettingsAction, onWorkProfile, onExternalSubs,
     onSelectSecondary, getSecondary,
     onSetSignSource, getSignSource, getSecondaryHasSigns,
@@ -712,12 +712,18 @@
       // the primary menu so daily actions don't require opening Manage.
       const quick = [];
       if (onExternalSubs) quick.push({ icon: '📂', label: '外部字幕…', onClick: () => { close(); onExternalSubs(); } });
+      const translateAction = getTranslateAction?.();
       if (getCancelAction?.() && onCancelTranslate) {
         quick.push({ icon: '⏹', label: 'Cancel', onClick: () => { close(); onCancelTranslate(); } });
-      } else if (getTranslateAction?.() && onTranslate) {
-        quick.push({ icon: '🌐', label: 'Translate', onClick: () => { close(); onTranslate(); } });
+      } else if (translateAction && onTranslate) {
+        const [icon, ...words] = translateAction.label.split(' ');
+        quick.push({ icon, label: words.join(' '), onClick: () => { close(); onTranslate(); } });
       }
       if (quick.length) menuEl.appendChild(make2ColRow(quick));
+      const alternate = translateAction && getAlternateTranslateAction?.();
+      if (alternate && onAlternateTranslate) {
+        menuEl.appendChild(makeActionRow(alternate, () => { close(); onAlternateTranslate(); }));
+      }
 
       // (d) Show on screen + Manage sources — a compact two-up row.
       const tools = [];

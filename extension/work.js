@@ -225,3 +225,6 @@ self.CRSubFix.i18n.ready.then(() => {
   status(() => result.snapshot ? t('作品线索已载入，尚未调用 API。') : t('已载入保存的资料。'));
   if (result.snapshot) reviewEditor.refresh();
 }).catch(failure);
+window.addEventListener('focus', () => {
+  if (state?.snapshot && !busy && !reviewEditor.hasPending()) reviewEditor.refresh();
+});

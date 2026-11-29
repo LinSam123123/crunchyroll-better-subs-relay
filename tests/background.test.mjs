@@ -30,10 +30,10 @@ test('saving config never returns key, public settings exclude key/url/model', a
 });
 test('page cannot get/save/test config or enable translation through settings bridge', async () => {
   const app = await configured();
-  for (const type of ['MT_GET_CONFIG', 'MT_SAVE_CONFIG', 'MT_TEST', 'MT_CLEAR_KEY']) {
+  for (const type of ['MT_GET_CONFIG', 'MT_LIST_MODELS', 'MT_SAVE_CONFIG', 'MT_TEST', 'MT_CLEAR_KEY']) {
     assert.equal((await app.send(type, savePayload(), app.content)).error, 'SENDER_NOT_ALLOWED');
   }
-  for (const key of ['mtApiKey', 'relayConfig', 'mtProvider', 'mtEnabled', 'mtConfigTag', 'mtMaxChars', 'mtConcurrency', 'mtTimeoutMs']) {
+  for (const key of ['mtApiKey', 'relayConfig', 'mtProvider', 'mtEnabled', 'mtConfigTag', 'mtMaxChars', 'mtConcurrency', 'mtTimeoutMs', 'mtQuickDefault']) {
     assert.equal((await app.send('SET_PUBLIC_SETTING', { key, value: true }, app.content)).error, 'SETTING_NOT_ALLOWED');
   }
   assert.equal((await app.send('SET_PUBLIC_SETTING', { key: 'showSigns', value: false }, app.content)).ok, true);
@@ -92,6 +92,67 @@ test('translation uses stored host/key, not page supplied connection parameters'
   const call = app.calls.find(c => Array.isArray(c) && c[0] === 'fetch');
   assert.equal(call[1], config.baseUrl + '/chat/completions');
   assert.equal(call[2].headers.Authorization, 'Bearer test-secret-only');
+});
+test('model discovery accepts draft credentials and does not forward a stored key to a different origin', async () => {
+  const app = await configured({ fetcher: () => Response.json({ data: [
+    { id: 'second-model' }, { id: 'first-model' }, { id: 'first-model' }, { id: 'bad\nmodel' },
+    { id: 'test-secret-only' }, { id: 'x'.repeat(201) },
+  ] }) });
+  const original = structuredClone(app.local);
+  const get = (baseUrl, apiKey = '') => app.send('MT_LIST_MODELS', { baseUrl, apiKey });
+  assert.deepEqual(await get(config.baseUrl), { ok: true, models: ['first-model', 'second-model'] });
+  assert.equal((await get('https://elsewhere.example/v1')).error, 'KEY_REQUIRED');
+  assert.equal((await get('https://elsewhere.example/v1', 'fixture-draft-key')).ok, true);
+  const calls = app.calls.filter(c => Array.isArray(c) && c[0] === 'fetch');
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0][1], config.baseUrl + '/models');
+  assert.equal(calls[0][2].method, 'GET');
+  assert.equal(calls[0][2].redirect, 'error');
+  assert.equal(calls[0][2].headers.Authorization, 'Bearer test-secret-only');
+  assert.equal(calls[1][2].headers.Authorization, 'Bearer fixture-draft-key');
+  app.deny();
+  assert.equal((await get(config.baseUrl)).error, 'HOST_PERMISSION_REQUIRED');
+  assert.deepEqual(app.local, original);
+});
+test('only quick translation sends configured tier and prompt choice', async () => {
+  const app = await configured();
+  await app.send('MT_SAVE_CONFIG', savePayload({
+    apiKey: '', config: { ...config, reasoningEffort: 'low', quickServiceTier: 'fast', quickDefault: true },
+  }));
+  const args = app.request();
+  const tag = app.local.mtConfigTag;
+  assert.equal((await app.send('MT_TRANSLATE', args, app.content)).ok, true);
+  assert.equal((await app.send('MT_TRANSLATE', { ...args, fast: true }, app.content)).ok, true);
+  const bodies = () => app.calls.filter(c => Array.isArray(c) && c[0] === 'fetch').map(c => JSON.parse(c[2].body));
+  const [regular, quick] = bodies();
+  assert.equal(regular.service_tier, undefined);
+  assert.equal(quick.service_tier, 'fast');
+  assert.equal(quick.reasoning_effort, 'low');
+  assert.equal(quick.messages[0].content, regular.messages[0].content);
+  await app.send('MT_SAVE_CONFIG', savePayload({
+    apiKey: '', config: { ...config, reasoningEffort: 'low', quickServiceTier: 'fast', quickShortPrompt: true },
+  }));
+  assert.notEqual(app.local.mtConfigTag, tag);
+  assert.equal((await app.send('MT_TRANSLATE', { ...app.request(), fast: true }, app.content)).ok, true);
+  assert.ok(bodies().at(-1).messages[0].content.length < regular.messages[0].content.length);
+});
+test('a model that requires reasoning rejects None without retry and accepts Low or provider default', async () => {
+  const efforts = [];
+  const app = await configured({ fetcher: (_url, init) => {
+    const { reasoning_effort } = JSON.parse(init.body);
+    efforts.push(reasoning_effort);
+    if (reasoning_effort === 'none') {
+      return Response.json({ error: { param: 'reasoning_effort', message: 'Use low instead.' } }, { status: 400 });
+    }
+    return Response.json({ choices: [{ message: { content: '{"items":[{"id":"0","text":"OK"}]}' } }] });
+  } });
+  for (const [reasoningEffort, expected] of [['none', 'REASONING_EFFORT_UNSUPPORTED'], ['low', undefined], ['', undefined]]) {
+    assert.equal((await app.send('MT_SAVE_CONFIG', savePayload({ apiKey: '', config: { ...config, reasoningEffort } }))).ok, true);
+    const response = await app.send('MT_TRANSLATE', app.request(), app.content);
+    assert.equal(response.error, expected);
+    assert.equal(response.ok, expected === undefined);
+  }
+  assert.deepEqual(efforts, ['none', 'low', undefined]);
 });
 test('disabled translation, removed key, revoked permission prevent network calls', async () => {
   const app = await configured();
