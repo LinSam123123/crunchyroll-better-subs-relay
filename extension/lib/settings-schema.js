@@ -90,11 +90,12 @@
     // selectors cross into the page.  mtSource '' = auto-pick the best track.
     { key: 'mtEnabled',            attr: 'data-cr-mt-enabled',     default: false,      type: 'bool'   },
     { key: 'mtAutoTranslate',      attr: 'data-cr-mt-auto',        default: false,      type: 'bool'   },
+    { key: 'mtAutoOtherChinese',   attr: 'data-cr-mt-auto-other-chinese', default: true, type: 'bool'   },
     { key: 'mtQuickDefault',       attr: 'data-cr-mt-quick',       default: false,      type: 'bool'   },
     { key: 'mtWorkEnabled',        attr: 'data-cr-mt-work-enabled', default: false,      type: 'bool'   },
     { key: 'mtEpisodeWork',        attr: 'data-cr-mt-episode-work', default: false,     type: 'bool'   },
     { key: 'mtProvider',           attr: 'data-cr-mt-provider',    default: 'relay',    type: 'string' },
-    { key: 'mtTarget',             attr: 'data-cr-mt-target',      default: 'zh-CN',    type: 'string' },
+    { key: 'mtTarget',             attr: 'data-cr-mt-target',      default: 'auto',     type: 'string' },
     { key: 'mtSource',             attr: 'data-cr-mt-source',      default: 'en-US',    type: 'string' },
     { key: 'mtConfigTag',          attr: 'data-cr-mt-config-tag',  default: '',         type: 'string' },
     { key: 'mtBatchSize',          attr: 'data-cr-mt-batch-size',  default: 30,         type: 'int'    },
@@ -162,6 +163,36 @@
   const ATTRS = SCHEMA.map(e => e.attr);
 
   const NS = (typeof self !== 'undefined' ? self : globalThis);
+  const interfaceTargets = { 'zh-Hans': 'zh-CN', 'zh-Hant': 'zh-TW', en: 'en-US', ja: 'ja-JP' };
+  const browserTargets = { de: 'de-DE', fr: 'fr-FR', it: 'it-IT', ja: 'ja-JP', ko: 'ko-KR', ru: 'ru-RU' };
+  // The historical ja-JP source is English text from the Japanese audio session.
+  function sourceLanguage(track) {
+    if (track === 'official-ja-JP') return 'ja-JP';
+    if (track === 'ja-JP' || track === 'en') return 'en-US';
+    return track;
+  }
+  function validSourceTrack(track) {
+    return typeof track === 'string' && (track === '' || track === 'official-ja-JP' ||
+      /^[a-z]{2,3}(?:-[A-Z][a-z]{3})?(?:-[A-Z]{2}|-\d{3})?$/.test(track));
+  }
+  function resolveTarget(preference, interfaceLanguage, languages = NS.navigator?.languages?.length
+    ? NS.navigator.languages : [NS.navigator?.language]) {
+    if (preference && preference !== 'auto') return preference;
+    if (Object.hasOwn(interfaceTargets, interfaceLanguage)) return interfaceTargets[interfaceLanguage];
+    for (const value of languages) {
+      if (typeof value !== 'string') continue;
+      const [language, ...variants] = value.toLowerCase().split('-');
+      if (language === 'zh') {
+        if (variants.includes('hans')) return 'zh-CN';
+        return variants.some(v => ['hant', 'tw', 'hk', 'mo'].includes(v)) ? 'zh-TW' : 'zh-CN';
+      }
+      if (language === 'en') return variants[0] === 'gb' ? 'en-GB' : 'en-US';
+      if (language === 'es') return !variants.length || variants[0] === 'es' ? 'es-ES' : 'es-419';
+      if (language === 'pt') return variants[0] === 'pt' ? 'pt-PT' : 'pt-BR';
+      if (Object.hasOwn(browserTargets, language)) return browserTargets[language];
+    }
+    return 'en-US';
+  }
   NS.CRSubFix = NS.CRSubFix || {};
-  NS.CRSubFix.settings = { SCHEMA, ATTRS, defaults, writeAttrs, readAll, read, write };
+  NS.CRSubFix.settings = { SCHEMA, ATTRS, defaults, writeAttrs, readAll, read, write, resolveTarget, sourceLanguage, validSourceTrack };
 })();

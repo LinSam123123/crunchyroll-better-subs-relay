@@ -132,7 +132,7 @@
     const token = toggleToken();
     if (!token || data.token !== token) return;
     let payload = data.payload;
-    if (['stream', 'translate', 'progress', 'work-open', 'work-context'].includes(data.method)) {
+    if (['stream', 'translate', 'progress'].includes(data.method)) {
       let workHint = {};
       try { workHint = self.CRSubFix.workProfiles.detect(document, location.href); } catch (_) {}
       payload = { ...payload, workHint };
@@ -208,8 +208,18 @@
     } else if (['work-open', 'work-context', 'work-update'].includes(data.method)) {
       try {
         const types = { 'work-open': MSG.WORK_OPEN, 'work-context': MSG.WORK_CONTEXT, 'work-update': MSG.WORK_UPDATE };
-        Promise.resolve(chrome.runtime.sendMessage({ type: types[data.method], payload }))
-          .then(reply).catch(() => reply({ ok: false, error: 'BACKGROUND_UNAVAILABLE' }));
+        (async () => {
+          if (data.method !== 'work-update') {
+            const M = self.CRSubFix.episodeMetadata;
+            const meta = await M.wait(document, () => location.href, payload?.guid, {
+              timeoutMs: 2500, accept: value => !value.metadataPending,
+            });
+            if (!meta) return { ok: false, error: 'WORK_CONTEXT_EXPIRED' };
+            payload = { ...payload, workHint: self.CRSubFix.workProfiles.hint(meta, meta.guid) };
+          }
+          if (data.method === 'work-context') reply({ workContextReceived: true });
+          return chrome.runtime.sendMessage({ type: types[data.method], payload });
+        })().then(reply).catch(() => reply({ ok: false, error: 'BACKGROUND_UNAVAILABLE' }));
       } catch (_) { reply({ ok: false, error: 'BACKGROUND_UNAVAILABLE' }); }
     } else {
       reply({ ok: false, error: 'unknown-method' });
@@ -388,7 +398,7 @@
       // octopusVideo can be null during a teardown race; fall back to the live
       // element so the repaint nudge (the whole point of this line) still fires.
       const vEl = octopusVideo || document.querySelector('video');
-      try { if (vEl) octopus.setCurrentTime(vEl.currentTime); } catch (_) {}
+      try { if (vEl) octopus.setCurrentTime(vEl.currentTime + octopus.timeOffset); } catch (_) {}
     } catch (_) { destroyOctopus(); setOctopusAss(ass); }
   }
 
@@ -419,6 +429,7 @@
   }
   const isCtxDead = (e) => /context invalidated/i.test(String((e && e.message) || e));
 
+  let signStart = 0;
   async function setOctopusAss(ass) {
     const seq = ++octopusSeq;
     const SO = self.SubtitlesOctopus || (typeof SubtitlesOctopus !== 'undefined' ? SubtitlesOctopus : null);
@@ -427,6 +438,10 @@
     if (!extensionAlive()) return;   // extension reloaded under an open tab — getURL is dead; a page reload fixes it
     if (!SO)    { console.warn('[CR Sub Fix] SubtitlesOctopus not loaded — signs fall back to CSS'); return; }
     if (!video) { console.warn('[CR Sub Fix] no <video> for libass yet'); return; }
+    if (octopus && octopusVideo === video && octopus.timeOffset !== -signStart) {
+      octopus.timeOffset = -signStart;
+      octopus.setCurrentTime(video.currentTime - signStart);
+    }
     if (octopus && octopusAss === ass && octopusVideo === video) return;       // unchanged
     if (octopus && octopusVideo === video) {                                   // same video, new track
       // Same font set → just re-feed the track; only a sign-FONT change (the
@@ -452,13 +467,14 @@
       octopusFontKey = JSON.stringify(fontOpts);
       octopus = new SO({
         video: v,
+        timeOffset: -signStart,
         subContent: styleSignsAss(ass),   // applies the sign colour/outline/box override
         workerUrl,
         ...fontOpts,            // fallbackFont (+ availableFonts for the "Original" mapping)
         onError: (e) => console.warn('[CR Sub Fix] octopus error', e),
         // Ignore the ready callback if a newer push has already superseded this
         // build — otherwise a stale instance nudges a frame it no longer owns.
-        onReady: () => { if (seq !== octopusSeq) return; dlog('[CR Sub Fix] libass ready ✓'); try { octopus && octopus.setCurrentTime(v.currentTime); } catch (_) {} },
+        onReady: () => { if (seq !== octopusSeq) return; dlog('[CR Sub Fix] libass ready ✓'); try { octopus && octopus.setCurrentTime(v.currentTime - signStart); } catch (_) {} },
       });
     } catch (e) {
       if (!isCtxDead(e)) console.warn('[CR Sub Fix] octopus init failed', e);
@@ -473,6 +489,7 @@
     const token = toggleToken();
     if (!token || data.token !== token) { console.warn('[CR Sub Fix] sign msg rejected — token mismatch'); return; }
     dlog('[CR Sub Fix] sign layer ←', data.ass ? (data.ass.length + ' chars') : 'cleared');
+    signStart = Number.isFinite(data.signStart) && data.signStart > 0 ? data.signStart : 0;
     setOctopusAss(data.ass || null);   // async; fire-and-forget
   });
 

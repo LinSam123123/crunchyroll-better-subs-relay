@@ -10,7 +10,8 @@ const response = value => new Response(typeof value === 'string' ? value : JSON.
 test('episode label fallback requires an explicit consistent season and episode for the current watch', () => {
   const c = context();
   let guid = 'CURRENT';
-  c.CRSubFix = { workProfiles: { detect: () => ({ guid, seriesId: 'SERIES' }), route: () => null } };
+  load(c, 'lib/work-profiles.js');
+  c.CRSubFix.workProfiles.detect = () => ({ guid, seriesId: 'SERIES' });
   load(c, 'lib/episode-metadata.js');
   const detect = (title, heading = '') => c.CRSubFix.episodeMetadata.detect({ title,
     querySelectorAll: selector => selector === 'main h1' ? [{ textContent: heading }] : [] }, 'https://www.crunchyroll.com/watch/CURRENT/title');

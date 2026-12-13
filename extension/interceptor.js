@@ -290,7 +290,7 @@
           const asset = am ? am[1] : '';
           out.push('asset: ' + (asset || '(none)'));
           let off = 0; try { off = priOffset(); } catch (_) {}
-          const active = (ep.cuesAt(v.currentTime, off) || []).filter((c) => c.pos);
+          const active = (ep.cuesAt(v.currentTime - featureStart(), off) || []).filter((c) => c.pos);
           out.push('-- parsed signs on screen --');
           for (const c of active) out.push(`  "${(c.text || '').replace(/\s+/g, ' ').slice(0, 30)}" frz=${c.frz} frx=${c.frx} fry=${c.fry} fax=${c.fax} fay=${c.fay} fscx=${c.fscx} fscy=${c.fscy} an=${c.alignment} pos=${c.pos ? c.pos.x + ',' + c.pos.y : '-'}`);
           // collect every cached file
@@ -356,7 +356,7 @@
 
   // Human-readable names for audio-locale codes (each dub = a subtitle source option)
   const LOCALE_LABELS = {
-    'ja-JP': 'English (Japanese audio)', 'en-US': 'English',
+    'ja-JP': 'English (Japanese audio)', 'official-ja-JP': 'Japanese', 'en-US': 'English',
     'en-GB': 'English (UK)',      'de-DE': 'Deutsch',
     'es-419':'Español (Lat)',     'es-ES': 'Español (España)',
     'ca-ES': 'Català',            'fr-FR': 'Français',
@@ -378,7 +378,7 @@
   };
   // Short 2-char labels shown on the toggle button while a source is active
   const LOCALE_SHORT = {
-    'ja-JP':'JP','en-US':'EN','en-GB':'EN','de-DE':'DE',
+    'ja-JP':'JP','official-ja-JP':'JA','en-US':'EN','en-GB':'EN','de-DE':'DE',
     'es-419':'ES','es-ES':'ES','ca-ES':'CA',
     'fr-FR':'FR','pt-BR':'PT','pt-PT':'PT','it-IT':'IT',
     'ru-RU':'RU','ar-ME':'AR','ar-SA':'AR',
@@ -455,6 +455,7 @@
     getEpisode:      () => currentEp(),
     isOverlayActive: () => overlayActive,
     localeLabels:    LOCALE_LABELS,
+    subtitleTracks,
     onSelectLocale:  (locale) => { manualSourceEpoch++; selectSource(locale); },
     onSelectCustom:  (id)     => {
       manualSourceEpoch++;
@@ -566,6 +567,7 @@
     const ep = currentEp();
     if (!ep) return false;
     if (isCustomId(locale)) return ep.getCustomSource(locale) ? true : false;
+    if (locale === 'official-ja-JP') return !!ep.catalog.urlFor('ja-JP');
     if (locale === 'ja-JP') {
       if (ep.jpCaptionUrl || ep.jpSubtitleUrl) return true;
       if (ep.catalog.entries?.().some(([s]) => s === 'ja-JP')) return false;
@@ -617,14 +619,17 @@
   const validateSubDuration = (cues) =>
     WRONG_TITLE.validate(cues, videoEl?.duration ?? NaN);
 
-  const tryAlternateSession = (lang) => WRONG_TITLE.findReplacement({
-    lang,
-    ep:                    currentEp(),
-    fetchAndParseSubs,
-    fetchSubUrlForSource,
-    getVideoDurationSec:   () => videoEl?.duration ?? NaN,
-    log:                   (msg) => log.info(msg),
-  });
+  async function tryAlternateSession(lang, ep) {
+    let rawText = null;
+    const replacement = await WRONG_TITLE.findReplacement({
+      lang, ep,
+      fetchAndParseSubs: url => ep.disposed ? [] : fetchAndParseSubs(url, raw => { rawText = raw; }),
+      fetchSubUrlForSource: (...args) => ep.disposed ? { fetchFailed: true } : fetchSubUrlForSource(...args),
+      getVideoDurationSec: () => videoEl?.duration ?? NaN,
+      log: msg => log.info(msg),
+    });
+    return replacement && { ...replacement, rawText };
+  }
 
   let bgValidatePending = false;
   async function backgroundValidateAll() {
@@ -674,7 +679,16 @@
   // Returns the best subtitle URL for the given locale given what's currently
   // playing.  Same-language vs cross-language priority lives in the catalog
   // (lib/subtitle-catalog.js) — see urlFor() there.
-  const getSubtitleUrl = (subtitleLocale) => currentEp()?.catalog.urlFor(subtitleLocale) ?? null;
+  const catalogLocale = track => track === 'official-ja-JP' ? 'ja-JP' : track;
+  const getSubtitleUrl = track => currentEp()?.catalog.urlFor(catalogLocale(track)) ?? null;
+  function subtitleSession(ep, track) {
+    const lang = catalogLocale(track);
+    const url = ep.catalog.urlFor(lang);
+    const owner = url && ep.catalog.findSession(url, subUrlBase)?.session;
+    const locale = owner || lang;
+    return ep.catalog.versions().find(v => v.locale === locale)?.guid ||
+      (locale === ep.catalog.currentAudio() ? ep.guid : locale === 'ja-JP' ? ep.jpGuid : null);
+  }
 
   // Strip CDN auth parameters from a subtitle URL so two URLs for the same file
   // compare equal even when auth tokens differ (same file, re-signed).
@@ -813,7 +827,7 @@
   // force=true re-applies even when the id is unchanged — needed when a custom
   // source's *content* changed under a stable id (e.g. re-uploading a file into
   // the single 'custom:local' slot while it's the active source).
-  function selectSource(locale, force) {
+  function selectSource(locale, force, remember = true) {
     const cur = currentEp();
     if (!cur) return;
     if (!force && cur.activeSource() === locale && overlayActive) return;
@@ -829,7 +843,7 @@
       stopSync();
     }
     cur.setActiveSource(locale);
-    if (!isCustomId(locale)) {
+    if (remember && !isCustomId(locale)) {
       try { localStorage.setItem(LOCALE_PREF_KEY, locale); } catch (_) {}
     }
     cur.clearCues();
@@ -1322,8 +1336,8 @@
         : t('no sync applied');
     }
 
-    setA.addEventListener('click',  () => { markA = videoEl.currentTime; recompute(); });
-    setB.addEventListener('click',  () => { markB = videoEl.currentTime; recompute(); });
+    setA.addEventListener('click',  () => { markA = featureTime(); recompute(); });
+    setB.addEventListener('click',  () => { markB = featureTime(); recompute(); });
     minus.addEventListener('click', () => nudge(-0.1));
     plus.addEventListener('click',  () => nudge(+0.1));
     resetB.addEventListener('click', reset);
@@ -1487,15 +1501,31 @@
     const d = event.data;
     if (!d || d.type !== PROTOCOL.POST.RPC_RES) return;
     const finish = _rpcPending.get(d.id);
-    if (finish) { if (!d.streamItem && !d.streamIssue) _rpcPending.delete(d.id); finish(d); }
+    if (finish) { if (!d.streamItem && !d.streamIssue && !d.workContextReceived) _rpcPending.delete(d.id); finish(d); }
   });
   function rpc(method, payload, timeoutMs = 30000) {
     if (method === 'external-active' || method === 'external-forget') externalChoiceRevision++;
     return new Promise((resolve) => {
       const id = ++_rpcSeq;
-      let done = false;
-      const finish = (d) => { if (done) return; done = true; clearTimeout(timer); resolve(d); };
-      const timer = setTimeout(() => { _rpcPending.delete(id); finish({ ok: false, error: 'timeout' }); }, timeoutMs);
+      let done = false, received = false;
+      const finish = (d) => {
+        if (done) return;
+        if (d.workContextReceived) {
+          if (method === 'work-context' && !received && payload?.episodeSamples?.length) {
+            // Once the bridge acknowledges, allow the full 120 s analysis limit plus worker overhead.
+            clearTimeout(timer);
+            timer = setTimeout(expire, 135000);
+          }
+          received = true;
+          return;
+        }
+        done = true; clearTimeout(timer); resolve(d);
+      };
+      const expire = () => {
+        _rpcPending.delete(id);
+        finish({ ok: false, error: method === 'work-context' && !received ? 'BACKGROUND_UNAVAILABLE' : 'timeout' });
+      };
+      let timer = setTimeout(expire, timeoutMs);
       _rpcPending.set(id, finish);
       window.postMessage({ type: PROTOCOL.POST.RPC_REQ, id, method, payload, token: TOGGLE_TOKEN }, window.location.origin);
     });
@@ -1608,14 +1638,19 @@
 
   // Choose the best CR track to translate FROM: the user's pref, else English,
   // else the active dub, else JP, else anything — never the target itself.
+  function subtitleTracks(ep) {
+    const tracks = new Set(ep.catalog.versions().map(version => version.locale));
+    for (const locale of ep.catalog.allSubtitleLocales()) tracks.add(locale === 'ja-JP' ? 'official-ja-JP' : locale);
+    return [...tracks].filter(locale => SETTINGS.validSourceTrack(locale));
+  }
   function pickMtSourceLocale(ep, target) {
-    const usable = (loc) => loc && (loc === 'ja-JP' ? 'en-US' : loc) !== target && localeHasContent(loc) !== false;
+    const usable = (loc) => loc && SETTINGS.sourceLanguage(loc) !== target && localeHasContent(loc) !== false;
     const pref = getMtSourcePref();
     if (usable(pref)) return pref;
     for (const loc of ['en-US', 'en-GB', ep.catalog.currentAudio(), 'ja-JP']) {
       if (usable(loc)) return loc;
     }
-    for (const v of ep.catalog.versions()) if (usable(v.locale)) return v.locale;
+    for (const loc of subtitleTracks(ep)) if (usable(loc)) return loc;
     return null;
   }
 
@@ -1626,6 +1661,7 @@
     // same evict + refetch the activation path (loadSubtitleCues) uses — so a
     // stale (expired-signature) URL can be replaced with a freshly-signed one.
     const resolveUrl = async (forceFresh) => {
+      if (ep.disposed || ep !== currentEp()) return null;
       if (locale === 'ja-JP') {
         // Evict under the SAME guid the fetch below will use — in the
         // dub-switch-carry state jpGuid is unset and only the persisted guid
@@ -1642,12 +1678,13 @@
         }
         return url;
       }
-      const v = ep.catalog.versions().find(v => v.locale === locale);
-      if (forceFresh) { ep.catalog.evictUrl(locale); if (v?.guid) ep.evictCachedSrcUrl(v.guid, locale); }
-      let url = forceFresh ? null : getSubtitleUrl(locale);
-      if (!url && v?.guid) {
-        const r = await fetchSubUrlForSource(v.guid, locale, ep.authHeaders);
-        url = r.url ?? getSubtitleUrl(locale);
+      const lang = catalogLocale(locale);
+      const guid = subtitleSession(ep, locale);
+      if (forceFresh && guid) { ep.catalog.evictUrl(lang); ep.evictCachedSrcUrl(guid, lang); }
+      let url = forceFresh ? null : ep.catalog.urlFor(lang);
+      if (!url && guid) {
+        const r = await fetchSubUrlForSource(guid, lang, ep.authHeaders);
+        url = r.url ?? ep.catalog.urlFor(lang);
       }
       return url;
     };
@@ -1712,6 +1749,8 @@
     _translating = true;
     _translateCancel = false;
     _translatePause = false;
+    const sourceAtStart = currentEp()?.activeSource();
+    const sourceEpochAtStart = typeof manualSourceEpoch === 'number' ? manualSourceEpoch : null;
     const hud = translationHud || UI.makeTranslationStatus(toastHost, {
       getAnchor: () => { injectProgressBar(); return document.getElementById(PROGRESS_ID); },
       onPause: () => { _translatePause = true; },
@@ -1719,12 +1758,12 @@
     translationHud = hud;
     hud.start(() => translateToTarget(opts));
     try {
-      const retained = opts?.checkpoint?.out.filter(t => typeof t === 'string').length || 0;
+      const retained = opts?.checkpoint?.retained || 0;
       const describe = () => retained ? t('Resuming {count} retained subtitles…', { count: retained }) : t('Loading source subtitles…');
-      hud.update(retained, opts?.checkpoint?.out.length || 0, describe(), describe);
-      setTranslateProgress(retained, opts?.checkpoint?.out.length || 0);
+      hud.update(retained, opts?.checkpoint?.total || 0, describe(), describe);
+      setTranslateProgress(retained, opts?.checkpoint?.total || 0);
       log.info('Machine translation requested.');
-      await runTranslation(opts, hud);
+      await runTranslation(opts, hud, sourceAtStart, sourceEpochAtStart);
     } catch (e) {
       const code = /^[A-Z][A-Z0-9_]*$/.test(e?.message || '') ? e.message : 'CLIENT_ERROR';
       // Exceptions before the first request must not vanish with the menu/HUD.
@@ -1740,7 +1779,7 @@
       if (typeof scheduleAutoTranslate === 'function') scheduleAutoTranslate();
     }
   }
-  async function runTranslation(opts, hud) {
+  async function runTranslation(opts, hud, sourceAtStart, sourceEpochAtStart) {
     const progress = (done, count, describe) => hud.update(done, count, describe(), describe);
     const ep = currentEp();
     if (!ep) throw new Error('NO_EPISODE');
@@ -1769,14 +1808,24 @@
 
     const fetched = checkpoint?.fetched ||
       await NS.mtUtils.withTimeout(fetchCuesForLocale(ep, source), 20000, 'SUBTITLE_FETCH_TIMEOUT');
-    if (ep.disposed) { hud.fade(); return; }
+    if (ep.disposed || _translateCancel) { hud.fade(); return; }
     const cues       = fetched && fetched.cues;
-    // fetched.rawText comes from the sessionStorage raw cache, which can miss
-    // under quota pressure — fall back to the active source's in-memory raw
-    // (translating FROM the active source is the common case anyway).
-    const baseRawAss = checkpoint ? checkpoint.baseRawAss : (fetched && fetched.rawText) || _signRawAss;
+    // Only use the raw file that provided these cues.
+    const baseRawAss = checkpoint ? checkpoint.baseRawAss : fetched?.rawText;
     if (!cues || !cues.length) {
       throw new Error('SOURCE_SUBTITLES_UNAVAILABLE');
+    }
+    if (opts?.automatic) {
+      if (!isMtAutoTranslate() || target !== getMtTarget()) { hud.fade(); return; }
+      const official = resolveOfficialTargetLocale(ep, target);
+      if (official) {
+        if (manualSourceEpoch === sourceEpochAtStart) selectSource(official, false, false);
+        if (episodeWork && manualSourceEpoch === sourceEpochAtStart) {
+          await prepareEpisodeWork(ep, source, target, fetched);
+        }
+        hud.fade();
+        return;
+      }
     }
     if (episodeWork && !checkpoint) progress(0, 0, () => t('Preparing this episode’s translation context…'));
     const workResult = workEnabled ? await rpc('work-context', {
@@ -1798,56 +1847,97 @@
     // it to the batch so it rides the same retry/resume/quota path as dialogue.
     const signsBase = checkpoint ? checkpoint.signsBase : buildSignsAss(baseRawAss);
     const signParse = checkpoint ? checkpoint.signParse : signsBase ? extractSignTexts(signsBase) : null;
-    const nDlg = texts.length;                                   // dialogue / signs split point
+    const nDlg = texts.length; // Keep the original cache indices for upgrades.
     if (signParse && signParse.texts.length) texts.push(...signParse.texts);
+    const signAliases = new Map();
+    const cuesBySignLine = new Map();
+    cues.forEach((cue, index) => {
+      if (!cue.assSignLine) return;
+      const matches = cuesBySignLine.get(cue.assSignLine) ?? [];
+      matches.push(index);
+      cuesBySignLine.set(cue.assSignLine, matches);
+    });
+    signParse?.slots.forEach((slot, index) => {
+      const cueIndex = cuesBySignLine.get(signParse.lines[slot.lineIdx].trim())?.shift();
+      if (cueIndex !== undefined) signAliases.set(nDlg + index, cueIndex);
+    });
+    const total = texts.length - signAliases.size;
     const out   = new Array(texts.length);
     const reference = workToken ? `${signsBase || ''}\nwork:${workToken}` : signsBase;
     const hash = await self.CRSubFix.mtUtils.fingerprint(cues, fast ? `${reference || ''}\nmode:fast` : reference);
     const id = mtId(target, provider, configTag, source, hash);
-    const stopped = () => {
-      if (ep.disposed || _translateCancel) return true;
+    const validRun = () => {
+      if (ep.disposed) return false;
       if (!isMtEnabled()) throw new Error('TRANSLATION_DISABLED');
       if (SETTINGS.read(html, 'mtConfigTag') !== configTag) throw new Error('CONFIG_CHANGED');
       if ((SETTINGS.read(html, 'mtWorkEnabled') === true && provider === 'relay') !== workEnabled) throw new Error('WORK_CHANGED');
-      return false;
+      return true;
     };
+    const stopped = () => _translateCancel || !validRun();
+    const shouldAutoSelectMt = () => {
+      if (typeof manualSourceEpoch === 'number' && manualSourceEpoch !== sourceEpochAtStart) return false;
+      const current = ep.activeSource();
+      return current === sourceAtStart || !current || current === id
+        || (sourceEpochAtStart !== null && !isCustomId(current));
+    };
+    const translatedSigns = (values, fallback = false) => signParse
+      ? rebuildSignsAss({ ...signParse, lines: signParse.lines.slice() }, signParse.texts.map((text, index) => {
+        const slot = nDlg + index;
+        const translated = values[signAliases.get(slot) ?? slot];
+        return translated != null ? NS.mtUtils.plainText(translated) : fallback ? text : null;
+      })) : signsBase || null;
     if (stopped()) { hud.fade(); return; }
 
     // Resume any saved partial progress for this exact (guid,source,target,provider).
     const partKey = mtPartialKey(ep.guid, source, target, provider, configTag, hash);
     const cachePayload = { key: partKey, guid: ep.guid, configTag, total: texts.length, workToken, target, source };
-    const stored = checkpoint && !streaming ? null : await rpc('progress', { ...cachePayload, action: 'get' });
-    if ((!checkpoint || streaming) && !stored?.ok) throw new Error(stored?.error === 'WORK_CHANGED' ? 'WORK_CHANGED' : 'CACHE_UNAVAILABLE');
+    const stored = await rpc('progress', { ...cachePayload, action: 'get' });
+    if (stopped()) return;
+    if (!stored?.ok) throw new Error(stored?.error === 'WORK_CHANGED' ? 'WORK_CHANGED' : 'CACHE_UNAVAILABLE');
     const completedSource = ep.getCustomSource(id);
     if (completedSource && !completedSource.incomplete) {
       if (Array.isArray(stored?.values)) {
+        const values = stored.values.slice();
+        for (const [slot, cueIndex] of signAliases) values[cueIndex] ??= values[slot];
         ep.addCustomSource({ ...completedSource, reviewCacheKey: partKey,
-          srcCues: completedSource.srcCues.map((cue, i) => typeof stored.values[i] === 'string'
-            ? { ...cue, text: NS.mtUtils.plainText(stored.values[i]) } : cue) });
+          signRawAss: translatedSigns(values),
+          srcCues: completedSource.srcCues.map((cue, i) => typeof values[i] === 'string'
+            ? { ...cue, text: NS.mtUtils.plainText(values[i]) } : cue) });
       }
-      hud.fade(); selectSource(id); return;
+      hud.fade();
+      if (shouldAutoSelectMt()) selectSource(id, true);
+      return;
     }
     const legacy = !checkpoint && !stored.values ? STORAGE.lsGet(partKey) : null;
     const saved = checkpoint?.out || stored?.values || legacy;
     let persisted = checkpoint ? checkpoint.persisted : !legacy;
-    let resumed = 0;
     if (Array.isArray(saved) && saved.length === texts.length) {
       for (let i = 0; i < texts.length; i++) if (typeof saved[i] === 'string' && saved[i].trim()) {
-        out[i] = self.CRSubFix.mtUtils.plainText(saved[i]); resumed++;
+        out[i] = self.CRSubFix.mtUtils.plainText(saved[i]);
       }
     }
-    // A disconnected page may have missed a cue the worker already committed.
-    if (streaming && Array.isArray(stored?.values) && stored.values.length === texts.length) {
+    // The worker may hold edits or translations completed after this checkpoint.
+    if (checkpoint && Array.isArray(stored?.values) && stored.values.length === texts.length) {
       stored.values.forEach((text, i) => {
-        if (out[i] == null && typeof text === 'string' && text.trim()) {
-          out[i] = NS.mtUtils.plainText(text); resumed++;
+        if (typeof text === 'string' && text.trim()) {
+          out[i] = NS.mtUtils.plainText(text);
         }
       });
     }
+    for (const [slot, cueIndex] of signAliases) {
+      // Older versions translated the same sign separately in both slots.
+      if (out[cueIndex] == null && out[slot] != null) {
+        out[cueIndex] = out[slot];
+        persisted = false; // Migrate the existing result before sending new work.
+      }
+    }
     const todo = [];
+    let resumed = 0;
     for (let i = 0; i < texts.length; i++) {
-      if (!texts[i].trim()) { out[i] = texts[i]; resumed++; }
-      else if (out[i] == null) todo.push(i);
+      if (signAliases.has(i)) continue;
+      if (!texts[i].trim()) out[i] = texts[i];
+      if (out[i] == null) todo.push(i);
+      else resumed++;
     }
     let batches;
     try {
@@ -1869,27 +1959,17 @@
 
     let done = resumed;
     const resume = { ep, configTag, workToken, fast, fetched: { cues: cues.map(c => ({ ...c })), rawText: fetched.rawText },
-      baseRawAss, signsBase, signParse, out, persisted, epoch: mtProgressEpoch };
+      baseRawAss, signsBase, signParse, out, persisted, total, retained: done, epoch: mtProgressEpoch };
     hud.setResume(() => translateToTarget({ target, provider, source, batchSize: TUNE.batch, checkpoint: resume }));
-    const initialSource = ep.activeSource();
-    const startManualEpoch = typeof manualSourceEpoch === 'number' ? manualSourceEpoch : null;
-    const shouldAutoSelectMt = () => {
-      const cur = ep.activeSource();
-      if (cur === initialSource) return true;
-      if (typeof manualSourceEpoch === 'number' && manualSourceEpoch === startManualEpoch) {
-        return !cur || cur === id || typeof isCustomId !== 'function' || !isCustomId(cur);
-      }
-      return false;
-    };
     let published = false;
     function publish() {
       if (stopped() || !done) return;
       const previous = ep.getCustomSource(id);
       const record = { ...CUSTOM.makeMtSource({
-        id, target, source, label: `${tLabel} (${pLabel})${done < texts.length ? ` [${done}/${texts.length}]` : ''}`,
+        id, target, source, label: `${tLabel} (${pLabel})${done < total ? ` [${done}/${total}]` : ''}`,
         srcCues: cues.map((c, k) => ({ ...c, text: out[k] ?? c.text, srcText: c.text,
           translationStatus: out[k] != null ? 'translated' : 'pending' })),
-        signRawAss: signParse ? rebuildSignsAss(signParse, signParse.texts.map((text, i) => out[nDlg + i] ?? text)) : signsBase || null,
+        signRawAss: translatedSigns(out, true),
       }), incomplete: true, reviewCacheKey: partKey, sync: previous?.sync || { mode: 'none' } };
       ep.addCustomSource(record);
       sourceMenu.updateButtonVisibility();
@@ -1910,13 +1990,22 @@
     function coverageLabel() {
       const until = NS.mtUtils.coverage(cues, out, videoEl?.currentTime || 0);
       const ready = t('Ready through {time}', { time: `${Math.floor(until / 60)}:${String(Math.floor(until % 60)).padStart(2, '0')}` });
-      if (workResult.episodeStatus === 'fallback') return `${ready} · ${t('Episode analysis unavailable')}`;
+      if (workResult.episodeStatus === 'fallback') {
+        const reason = workResult.episodeReason;
+        if (reason === 'EPISODE_WORK_TIMEOUT') return ready + ' · ' +
+          t('Episode analysis timed out after {seconds}s', { seconds: workResult.timeoutSeconds });
+        if (reason === 'INVALID_WORK_PROFILE' || reason === 'INCOMPLETE_RESPONSE') {
+          return ready + ' · ' + t('Episode analysis returned no usable context');
+        }
+        return ready + ' · ' + t('Episode analysis unavailable') + (reason ? ' [' + reason + ']' : '');
+      }
       if (workResult.episodeStatus === 'ready') return `${ready} · ${t('Episode context in use')}`;
       return ready;
     }
     // Persist legacy/page-only results before new paid work, in bounded patches.
     if (!persisted && resumed) {
-      const entries = out.flatMap((text, index) => typeof text === 'string' && text.trim() ? [{ index, text }] : []);
+      const entries = out.flatMap((text, index) => !signAliases.has(index) && typeof text === 'string' && text.trim()
+        ? [{ index, text }] : []);
       persisted = true;
       for (let i = 0; i < entries.length; i += 50) {
         const res = await rpc('progress', { ...cachePayload, action: 'save', entries: entries.slice(i, i + 50) });
@@ -1926,19 +2015,20 @@
     }
     publish();
     if (!persisted && resumed) {
-      const describe = () => `${mtErrorText('CACHE_SAVE_FAILED')} (${done}/${texts.length} ${t('retained')}) [CACHE_SAVE_FAILED]`;
+      const describe = () => `${mtErrorText('CACHE_SAVE_FAILED')} (${done}/${total} ${t('retained')}) [CACHE_SAVE_FAILED]`;
       hud.error(describe(),
         () => translateToTarget({ target, provider, source, batchSize: TUNE.batch, checkpoint: resume }), 'Retry', describe);
       return;
     }
     const progressLabel = () => streaming ? t('Episode stream; resumed {count}; 1 request', { count: resumed }) :
       t('Resumed {count}; batch <= {batch}; concurrency {concurrency}', { count: resumed, batch: TUNE.batch, concurrency: TUNE.concurrency || 1 });
-    progress(done, texts.length, () => `${progressLabel()}; ${coverageLabel()}`);
-    setTranslateProgress(done, texts.length);
+    progress(done, total, () => `${progressLabel()}; ${coverageLabel()}`);
+    setTranslateProgress(done, total);
     const runId = crypto.randomUUID();
     const started = Date.now();
+    const translationTime = () => t('Translation: {seconds}s', { seconds: Math.round((Date.now() - started) / 1000) });
     const metrics = [];
-    NS.lastTranslationStats = { startedAt: new Date().toISOString(), batches: metrics, resumed, total: texts.length, batchSize: TUNE.batch };
+    NS.lastTranslationStats = { startedAt: new Date().toISOString(), batches: metrics, resumed, total, batchSize: TUNE.batch };
     let failure, failureDetails, firstCueMs = null;
     try {
       if (streaming && todo.length) {
@@ -1950,23 +2040,24 @@
           timings: todo.map(i => i < nDlg ? { start: cues[i].start, end: cues[i].end } : null),
           source, target, provider, configTag, workToken, fast, requestId: runId, cache: cachePayload,
         }, (index, text) => {
-          if (stopped()) return;
+          if (!validRun()) return; // Worker already saved this item, even if cancellation is in flight.
           if (!expected.has(index) || out[index] != null) throw new Error('INVALID_ITEM_ID');
           if (typeof text !== 'string' || !text.trim()) throw new Error('INVALID_ITEM_TEXT');
           out[index] = NS.mtUtils.plainText(text);
           if (firstCueMs === null) firstCueMs = Date.now() - started;
           done++;
+          resume.retained = done;
           publish();
-          setTranslateProgress(done, texts.length);
-          progress(done, texts.length, () => `${t('Episode stream')}; ${coverageLabel()}${issueLabel()} (${Math.round((Date.now() - started) / 1000)}s)`);
+          setTranslateProgress(done, total);
+          progress(done, total, () => `${t('Episode stream')}; ${coverageLabel()}${issueLabel()} · ${translationTime()}`);
         }, () => stopped() ? 'STREAM_CANCELLED' : _translatePause ? 'STREAM_PAUSED' : null, TUNE.timeout, issue => {
           if (stopped()) return;
           if (!expected.has(issue.index)) throw new Error('INVALID_ITEM_ID');
           if (issue.resolved) issues.delete(issue.index);
           else issues.set(issue.index, issue.reason);
-          progress(done, texts.length, () => `${t('Episode stream')}; ${coverageLabel()}${issueLabel()}`);
+          progress(done, total, () => `${t('Episode stream')}; ${coverageLabel()}${issueLabel()}`);
         });
-        failure = result.ok ? (done < texts.length ? 'INCOMPLETE_RESPONSE' : null) : result.error;
+        failure = result.ok ? (done < total ? 'INCOMPLETE_RESPONSE' : null) : result.error;
         failureDetails = result.details;
         metrics.push({ batch: 1, attempt: 0, items: todo.length, durationMs: Date.now() - started,
           firstIndex: todo[0], lastIndex: todo.at(-1), error: failure || null, streaming: true,
@@ -1978,9 +2069,9 @@
         priority: indices => NS.mtUtils.priority(indices, cues, videoEl?.currentTime || 0),
         warmStart: !resumed,
         paused: () => _translatePause,
-        pace: PACE, stopped, sleep,
+        pace: PACE, stopped, sleep, canAccept: validRun,
         send: (idxs, batchId, attempt) => {
-          progress(done, texts.length, () => attempt ? `${t('Retry {attempt} (1 request at a time)', { attempt })}; ${coverageLabel()}` :
+          progress(done, total, () => attempt ? `${t('Retry {attempt} (1 request at a time)', { attempt })}; ${coverageLabel()}` :
             `${t('Translating {source}', { source: sLabel })}; ${coverageLabel()}; ${progressLabel()}`);
           return rpc('translate', { texts: idxs.map(i => texts[i]), source, target, provider, configTag, workToken, fast,
             cache: cachePayload, indices: idxs, timings: idxs.map(i => i < nDlg ? { start: cues[i].start, end: cues[i].end } : null),
@@ -1991,9 +2082,10 @@
           if (clean.some(text => !text.trim())) throw new Error('INVALID_ITEM_TEXT');
           for (let j = 0; j < idxs.length; j++) out[idxs[j]] = clean[j];
           done += idxs.length;
+          resume.retained = done;
           publish();
-          setTranslateProgress(done, texts.length);
-          progress(done, texts.length, () => `${coverageLabel()} (${Math.round((Date.now() - started) / 1000)}s)`);
+          setTranslateProgress(done, total);
+          progress(done, total, () => `${coverageLabel()} · ${translationTime()}`);
           const savedBatch = await rpc('progress', { ...cachePayload, action: 'save',
             entries: idxs.map(index => ({ index, text: out[index] })) });
           if (!savedBatch?.ok) {
@@ -2008,14 +2100,14 @@
             chars: indices.reduce((n, i) => n + texts[i].length, 0) };
           metrics.push(row);
           log.info(`Translation batch: ${JSON.stringify(row)}`);
-          if (NS.mtUtils.retryable(metric.error)) progress(done, texts.length, () => 'Rate limited or busy; reducing to 1 request and waiting…');
+          if (NS.mtUtils.retryable(metric.error)) progress(done, total, () => 'Rate limited or busy; reducing to 1 request and waiting…');
         },
       });
       failure = result.error;
       }
     } finally {
       const summary = { elapsedMs: Date.now() - started, requests: metrics.length,
-        retries: metrics.filter(m => m.attempt > 0).length, resumed, completed: done, total: texts.length,
+        retries: metrics.filter(m => m.attempt > 0).length, resumed, completed: done, total,
         batchSize: TUNE.batch, persisted, mode: streaming ? 'episode-stream' : 'batch', firstCueMs };
       NS.lastTranslationStats = { ...summary, batches: metrics };
       log.info(`Translation summary: ${JSON.stringify(summary)}`);
@@ -2032,7 +2124,7 @@
       const reasons = { MISSING_TEXT: 'missing text', NOT_STRING: 'non-text value', EMPTY_TEXT: 'empty text',
         TEXT_TOO_LONG: 'text too long', SANITIZED_EMPTY: 'empty after formatting cleanup' };
       const affected = streaming && Array.isArray(failureDetails?.items) ? failureDetails.items.slice(0, 3)
-        .filter(item => Number.isInteger(item?.index) && item.index >= 0 && item.index < texts.length && reasons[item.reason])
+        .filter(item => Number.isInteger(item?.index) && item.index >= 0 && item.index < texts.length && !signAliases.has(item.index) && reasons[item.reason])
         .map(item => item.index < nDlg
           ? t('subtitle #{index} at {time} ({reason})', { index: item.index + 1, time: `${Math.floor(cues[item.index].start / 60)}:${String(Math.floor(cues[item.index].start % 60)).padStart(2, '0')}`, reason: t(reasons[item.reason]) })
           : t('sign #{index} ({reason})', { index: item.index - nDlg + 1, reason: t(reasons[item.reason]) })) : [];
@@ -2042,19 +2134,19 @@
         ? t('The episode stream ended early. Retry requests only missing items; additional charges may apply.')
         : mtErrorText(code);
       const mode = () => streaming ? t('episode stream') : t('batch <= {count}', { count: TUNE.batch });
-      const describe = () => `${description()}${detail} (${done}/${texts.length} ${retention()}; ${t('resumed {count}', { count: resumed })}; ${mode()})${note()} [${code}]`;
+      const describe = () => `${description()}${detail} (${done}/${total} ${retention()}; ${t('resumed {count}', { count: resumed })}; ${mode()})${note()} [${code}]`;
       hud.error(describe(),
         () => translateToTarget({ target, provider, source, batchSize, checkpoint: resume }), split ? 'Retry smaller batches' : 'Retry', describe);
       return;
     }
-    if (_translatePause && done < texts.length) return;
+    if (_translatePause && done < total) return;
 
     // Complete — the durable result remains available after a page reload.
     const mtCues = cues.map((c, k) => ({ ...c, text: out[k] || c.text, srcText: c.text,
       translationStatus: 'translated' }));
     // Put the sign translations (the tail of `out`) back into the signs .ass; a
     // missing one keeps its source-language text.  null = base has no signs.
-    const signRawAss = signParse ? rebuildSignsAss(signParse, out.slice(nDlg)) : (signsBase || null);
+    const signRawAss = translatedSigns(out);
     ep.addCustomSource({ ...CUSTOM.makeMtSource({
       id, target, source,
       label: `${tLabel} (${pLabel})`,
@@ -2113,9 +2205,8 @@
   // Valid CR official tracks for this episode usable as a translation source.
   function validSourceOptions(ep, target) {
     const opts = [['', 'Auto (best available)']];
-    for (const v of ep.catalog.versions()) {
-      const loc = v.locale;
-      if ((loc === 'ja-JP' ? 'en-US' : loc) === target || localeHasContent(loc) === false) continue;
+    for (const loc of subtitleTracks(ep)) {
+      if (SETTINGS.sourceLanguage(loc) === target || localeHasContent(loc) === false) continue;
       const val = ep.catalog.validation(loc);
       if (val === 'wrong-title' || val === 'no-subs') continue;
       opts.push([loc, LOCALE_LABELS[loc] ?? loc]);
@@ -2147,14 +2238,14 @@
 
     const toSel = mtSelect(), fromSel = mtSelect();
     let target = getMtTarget();
-    mtSetOptions(toSel,   MT_TARGET_OPTIONS,              target);
+    mtSetOptions(toSel, MT_TARGET_OPTIONS, getMtTargetPreference());
     mtSetOptions(fromSel, validSourceOptions(ep, target), getMtSourcePref() || '');
     uiText(panel.querySelector('[data-row="prov"]'), 'Engine: {provider}', { provider: MT_PROVIDER_LABELS[getMtProvider()] ?? 'Relay' });
     // Persist on change so choices stick across episodes (no re-picking); rebuild
     // From when the target changes (can't translate a language into itself).
     toSel.addEventListener('change', () => {
-      target = toSel.value;
-      setMtPref('target', target);
+      setMtPref('target', toSel.value);
+      target = resolveMtTarget(toSel.value);
       mtSetOptions(fromSel, validSourceOptions(ep, target), fromSel.value);
       setMtPref('source', fromSel.value);
     });
@@ -2172,7 +2263,7 @@
       setMtPref('target', toSel.value);
       setMtPref('source', fromSel.value);
       closeTranslatePanel();
-      translateToTarget({ target: toSel.value, source: fromSel.value || null, fast: isQuickDefault() }).catch(() => {});
+      translateToTarget({ target: resolveMtTarget(toSel.value), source: fromSel.value || null, fast: isQuickDefault() }).catch(() => {});
     });
 
     const mountTarget = document.fullscreenElement ?? videoEl.parentElement ?? document.body;
@@ -2304,7 +2395,7 @@
    * Fetch a subtitle file, parse it, and return cues.  Reuses the Episode's
    * session cache so repeated fetches of the same URL hit memory.
    */
-  async function fetchAndParseSubs(url) {
+  async function fetchAndParseSubs(url, onRaw) {
     if (!url) return [];
     const ep = currentEp();
     let text = ep?.getCachedRawText(url);
@@ -2316,7 +2407,11 @@
         ep?.setCachedRawText(url, text);
       } catch (_) { return []; }
     }
-    try { return parseSubtitles(text, url); } catch (_) { return []; }
+    try {
+      const cues = parseSubtitles(text, url);
+      if (typeof onRaw === 'function') onRaw(text);
+      return cues;
+    } catch (_) { return []; }
   }
 
   // ── Remaster progress HUD ─────────────────────────────────────────────────
@@ -2628,6 +2723,30 @@
   function syncTimingForEp(ep) {
     if (ep && _timingGuid !== ep.guid) loadTimingDeltas(ep.guid);
   }
+  // Subtitle files use the main feature's clock, while a stitched playlist
+  // includes the promo. Keep only timing, never the nested track URLs.
+  function mainWindow(data) {
+    const parts = data?.stitchedElements;
+    if (!Array.isArray(parts)) return null;
+    const mains = parts.filter(p => p?.type === 'main');
+    if (mains.length !== 1) return null;
+    const { start, end, timeline } = mains[0];
+    if (timeline === false || !Number.isFinite(start) || !Number.isFinite(end) ||
+        start <= 0 || end <= start) return null;
+    return { start, end };
+  }
+
+  function mainStart(main, duration) {
+    if (!main) return 0;
+    // The player's non-stitched fallback contains only the feature.
+    const feature = main.end - main.start;
+    if (Math.abs(duration - feature) < Math.min(1, main.start / 2)) return 0;
+    return main.start;
+  }
+
+  // Keep saved nudges, exported tracks and cue caches in feature time.
+  const featureStart = () => mainStart(currentEp()?.mainWindow, videoEl?.duration);
+  const featureTime = () => (videoEl?.currentTime || 0) - featureStart();
   const priOffset = () => { let g = 0; try { g = getSyncOffset(); } catch (_) {} return g + _timing.pri; };
   const secOffset = () => { let g = 0; try { g = getSyncOffset(); } catch (_) {} return g + _timing.sec; };
 
@@ -2662,13 +2781,15 @@
   // the popup schema value is only the first-run fallback.  (Provider + key stay
   // in the popup — Chrome only lets an extension PAGE request the host
   // permission, and a provider is paired with its key.)
-  const getMtTarget = () => {
+  const getMtTargetPreference = () => {
     if (typeof html?.hasAttribute === 'function' && html.hasAttribute('data-cr-mt-target')) {
-      return SETTINGS.read(html, 'mtTarget') || 'zh-CN';
+      return SETTINGS.read(html, 'mtTarget');
     }
     try { const v = localStorage.getItem('crSubFix_mt_target'); if (v) return v; } catch (_) {}
-    return SETTINGS.read(html, 'mtTarget') || 'zh-CN';
+    return SETTINGS.read(html, 'mtTarget');
   };
+  const resolveMtTarget = preference => SETTINGS.resolveTarget(preference, SETTINGS.read(html, 'uiLanguage'));
+  const getMtTarget = () => resolveMtTarget(getMtTargetPreference());
   const getMtSourcePref = () => {
     if (typeof html?.hasAttribute === 'function' && html.hasAttribute('data-cr-mt-source')) {
       return SETTINGS.read(html, 'mtSource') || '';
@@ -2682,6 +2803,7 @@
   };
   const isMtEnabled            = () => SETTINGS.read(html, 'mtEnabled');
   const isMtAutoTranslate      = () => SETTINGS.read(html, 'mtAutoTranslate');
+  const acceptsOtherChinese    = () => SETTINGS.read(html, 'mtAutoOtherChinese') !== false;
   const isMtConfigured         = () => html.getAttribute(PROTOCOL.ATTR.MT_CONFIGURED) === 'true';
   // Display names for MT TARGET languages.  Deliberately NOT LOCALE_LABELS —
   // that maps 'ja-JP' to "English (Japanese source)" (the CR dub-context label),
@@ -2695,6 +2817,7 @@
   const mtLangLabel = (loc) => MT_LANG_LABELS[loc] ?? LOCALE_LABELS[loc] ?? loc;
   // Ordered target options for the in-player Translate panel.
   const MT_TARGET_OPTIONS = [
+    ['auto', 'Follow language settings'],
     ['zh-CN', 'Chinese (Simplified)'], ['zh-TW', 'Chinese (Traditional)'],
     ['en-US', 'English'], ['en-GB', 'English (UK)'], ['ja-JP', 'Japanese'], ['ko-KR', 'Korean'],
     ['de-DE', 'Deutsch'], ['es-419', 'Español (Lat)'], ['es-ES', 'Español (España)'],
@@ -3210,11 +3333,46 @@
   }
 
   let _autoTranslateTimer = null;
+  function officialTargetLocales(target) {
+    if (!target) return [];
+    // Separate actual Japanese text from the legacy English-from-Japanese-audio slot.
+    if (target === 'ja-JP') return ['official-ja-JP'];
+    if (target === 'en-US') return [target, 'en-GB', 'en', 'ja-JP'];
+    if (target === 'en-GB') return [target, 'en-US', 'en', 'ja-JP'];
+    if (target === 'es-ES') return [target, 'es-419'];
+    if (target === 'es-419') return [target, 'es-ES'];
+    if (target === 'pt-PT') return [target, 'pt-BR'];
+    if (target === 'pt-BR') return [target, 'pt-PT'];
+    const chinese = ['zh-CN', 'zh-TW', 'zh-HK'];
+    return acceptsOtherChinese() && chinese.includes(target)
+      ? [target, ...chinese.filter(locale => locale !== target)] : [target];
+  }
   function resolveOfficialTargetLocale(ep, target) {
-    if (!ep || !target || target === 'ja-JP') return null;
-    if (localeHasContent(target) === true) return target;
-    if (target === 'en-US' && localeHasContent('ja-JP') === true) return 'ja-JP';
-    return null;
+    return ep ? officialTargetLocales(target).find(locale => localeHasContent(locale) === true) || null : null;
+  }
+  // A missing URL is not proof of absence while the main or original-audio
+  // playback response is still outstanding, or a target track is fetchable.
+  function officialCatalogSettled(ep, target) {
+    const playback = ep._autoSubtitlePlayback;
+    if (!playback) return false;
+    if (playback.jpGuid && playback.jpGuid !== ep._autoSubtitleJpGuid) return false;
+    for (const locale of officialTargetLocales(target)) {
+      if (localeHasContent(locale) !== null || locale === 'ja-JP') continue;
+      const guid = ep.catalog.versions().find(version => version.locale === locale)?.guid;
+      if (!guid || guid === playback.guid) continue; // This response was already checked.
+      const probes = ep._autoSubtitleProbes ??= new Map();
+      const key = guid + '|' + locale;
+      if (!probes.has(key)) {
+        probes.set(key, 'pending');
+        fetchSubUrlForSource(guid, locale, ep.authHeaders ?? ep.capturedAuth ?? {}).then(result => {
+          if (ep.disposed || currentEp() !== ep) return;
+          probes.set(key, result.fetchFailed ? 'failed' : 'done');
+          scheduleAutoTranslate(ep);
+        });
+      }
+      if (probes.get(key) !== 'done') return false;
+    }
+    return true;
   }
   function scheduleAutoTranslate(ep = currentEp()) {
     if (!ep || ep.disposed) return;
@@ -3225,17 +3383,53 @@
     }, 80);
   }
 
+  function episodeWorkEnabled() {
+    return getMtProvider() === 'relay' && SETTINGS.read(html, 'mtWorkEnabled') === true &&
+      SETTINGS.read(html, 'mtEpisodeWork') === true;
+  }
+  async function prepareEpisodeWork(ep, source, target, fetched) {
+    const configTag = SETTINGS.read(html, 'mtConfigTag');
+    const scope = JSON.stringify([configTag, source, target]);
+    if (ep._episodeWorkPrefetch === scope) return;
+    ep._episodeWorkPrefetch = scope;
+    const revision = externalChoiceRevision;
+    let retryBridge = false;
+    let acknowledged = false;
+    try {
+      const result = fetched || await NS.mtUtils.withTimeout(fetchCuesForLocale(ep, source), 20000, 'SUBTITLE_FETCH_TIMEOUT');
+      if (ep.disposed || ep !== currentEp() || ep._episodeWorkPrefetch !== scope || revision !== externalChoiceRevision ||
+          !isEnabled() || !isMtEnabled() || !episodeWorkEnabled() ||
+          SETTINGS.read(html, 'mtConfigTag') !== configTag || target !== getMtTarget()) return;
+      const episodeSamples = NS.mtUtils.episodeSamples(result?.cues || []);
+      if (!episodeSamples.length) return;
+      const response = await rpc('work-context', { guid: ep.guid, source, target, configTag, episodeSamples });
+      // A provider fallback or an ambiguous timeout may already have incurred a charge.
+      acknowledged = response?.ok === true || response?.error === 'timeout';
+      retryBridge = response?.error === 'BACKGROUND_UNAVAILABLE';
+    } catch (_) { /* Optional context must not interrupt playback. */ }
+    finally {
+      if (!acknowledged && ep._episodeWorkPrefetch === scope) {
+        ep._episodeWorkPrefetch = null;
+        if (retryBridge && ep._episodeWorkRetryScope !== scope && ep === currentEp() && !ep.disposed) {
+          ep._episodeWorkRetryScope = scope;
+          setTimeout(() => {
+            if (!ep.disposed && ep === currentEp() && revision === externalChoiceRevision &&
+                configTag === SETTINGS.read(html, 'mtConfigTag') && target === getMtTarget()) maybeStartAutoTranslate(ep);
+          }, 1500);
+        }
+      }
+    }
+  }
+
   function maybeStartAutoTranslate(ep = currentEp()) {
     if (!ep || ep.disposed || ep !== currentEp()) return;
     if (!isEnabled() || !isMtEnabled() || !isMtConfigured()) return;
     const autoTranslate = isMtAutoTranslate();
-    if (!autoTranslate && !(getMtProvider() === 'relay' && SETTINGS.read(html, 'mtWorkEnabled') === true &&
-        SETTINGS.read(html, 'mtEpisodeWork') === true)) return;
-    if (_translating || ep._autoTranslateHandled) return;
-    if ((ep.listCustomSources?.() ?? []).some(s => s.kind === 'external' || s.kind === 'local' || s.kind === 'mt')) {
-      ep._autoTranslateHandled = true;
-      return;
-    }
+    const analyze = episodeWorkEnabled();
+    if (_translating || (!autoTranslate && !analyze)) return;
+    const target = getMtTarget();
+    const tracks = ep.listCustomSources?.() ?? [];
+    if (tracks.some(s => s.kind === 'external' || s.kind === 'local')) return;
     const ext = externalRestores.get(ep);
     if (!ext) {
       restoreExternal(ep).catch(() => {});
@@ -3244,19 +3438,21 @@
     if (!ext.settled) return;
     const res = ext.result;
     if (res?.ok === false || (res?.record && res.active !== false) || res?.followError || res?.hasFollowRule) {
-      ep._autoTranslateHandled = true;
       return;
     }
-    const target = getMtTarget();
     const officialTarget = resolveOfficialTargetLocale(ep, target);
-    if (officialTarget) {
-      if (!autoTranslate) return;
+    if (!document.getElementById(BTN_ID)) return;
+    const translated = tracks.some(s => s.kind === 'mt' && s.lang === target);
+    if (officialTarget && autoTranslate && !translated && !ep._autoTranslateHandled) {
       ep._autoTranslateHandled = true;
       ep._autoTranslatedTarget = target;
-      if (ep.activeSource() !== officialTarget || !overlayActive) selectSource(officialTarget);
-      return;
+      if (ep.activeSource() !== officialTarget || !overlayActive) selectSource(officialTarget, false, false);
     }
-    const source = pickMtSourceLocale(ep, target);
+    if (!officialTarget && !translated && !officialCatalogSettled(ep, target)) return;
+    const needsTranslation = autoTranslate && !officialTarget && !translated;
+    if (needsTranslation ? ep._autoTranslateHandled : !analyze) return;
+    const preferred = pickMtSourceLocale(ep, target);
+    const source = officialTarget && (!preferred || localeHasContent(preferred) !== true) ? officialTarget : preferred;
     if (!source) return;
     if (source === 'ja-JP') {
       const hasJpUrl = !!(ep.jpCaptionUrl || ep.jpSubtitleUrl);
@@ -3266,26 +3462,14 @@
     } else if (localeHasContent(source) === false) {
       return;
     }
-    if (typeof document !== 'undefined' && !document.getElementById(BTN_ID)) return;
-    if (!autoTranslate) {
-      const configTag = SETTINGS.read(html, 'mtConfigTag');
-      const scope = JSON.stringify([configTag, source, target]);
-      if (ep._episodeWorkPrefetch === scope) return;
-      ep._episodeWorkPrefetch = scope;
-      const revision = externalChoiceRevision;
-      NS.mtUtils.withTimeout(fetchCuesForLocale(ep, source), 20000, 'SUBTITLE_FETCH_TIMEOUT').then(result => {
-        if (ep.disposed || ep !== currentEp() || _translating || revision !== externalChoiceRevision ||
-            SETTINGS.read(html, 'mtConfigTag') !== configTag || target !== getMtTarget() ||
-            source !== pickMtSourceLocale(ep, target)) return;
-        const episodeSamples = NS.mtUtils.episodeSamples(result?.cues || []);
-        if (episodeSamples.length) return rpc('work-context', { guid: ep.guid, source, target, configTag, episodeSamples });
-      }).catch(() => {});
+    if (!needsTranslation) {
+      prepareEpisodeWork(ep, source, target);
       return;
     }
     ep._autoTranslateHandled = true;
     ep._autoTranslatedTarget = target;
     log.info(`Auto-translating (no external subtitles): source=${source} target=${target}`);
-    translateToTarget().catch(() => {});
+    translateToTarget({ automatic: true, target, source }).catch(() => {});
   }
 
   // ── Pre-fetch JP data ──────────────────────────────────────────────────────
@@ -3315,18 +3499,17 @@
   async function maybePrefetch() {
     const ep = currentEp();
     if (!ep) return;
-    if (ep.prefetchTriggered || ep.jpCaptionUrl) return;
     const jpGuid = ep.getMappedJpGuid();
-    if (!jpGuid) return;
+    if (!jpGuid || ep.prefetchTriggered || ep._autoSubtitleJpGuid === jpGuid) return;
 
     ep.markPrefetchTriggered();
     const auth = ep.capturedAuth ?? {};
     log.info(`Pre-fetching JP data (ep: ${ep.guid}, jp: ${jpGuid})`);
-    let loaded = false;
     try {
       const jpData = await fetchAndCacheJpData(jpGuid, auth);
       if (ep.disposed || ep.getMappedJpGuid() !== jpGuid || (ep.jpGuid && ep.jpGuid !== jpGuid)) return;
       if (jpData?.jpRow) storeSessionSubs('ja-JP', jpData.jpRow);
+      if (jpData && !jpData.fetchFailed) ep._autoSubtitleJpGuid = jpGuid;
       ensureVersionList(ep);  // populate the picker for this (possibly dub) episode
       if (jpData?.captionUrl || jpData?.subtitleUrl) {
         ep.setJpUrls(jpData.captionUrl ?? null, jpData.subtitleUrl ?? null);
@@ -3334,13 +3517,13 @@
         ep.setAuthHeaders(auth);
         setJpStatus(PROTOCOL.STATUS.READY);
         log.info('JP pre-loaded. Caption:', ep.jpCaptionUrl, '| Sub:', ep.jpSubtitleUrl);
-        loaded = true;
         tryAutoActivate();
         scheduleAutoTranslate(ep);
         onJpDataReady();
         backgroundValidateAll().catch(() => {});
       } else {
         log.warn('Pre-fetch: no EN URL — other subtitle languages may still be available.');
+        if (jpData && !jpData.fetchFailed) scheduleAutoTranslate(ep);
       }
     } catch (err) {
       log.warn('Pre-fetch error:', err);
@@ -3348,7 +3531,7 @@
       // Don't strand recovery: if this attempt didn't load JP (no auth yet, or a
       // transient failure on a rapid switch), release the latch so the settle
       // retry — or a later auth capture — can try again.
-      if (!loaded && !ep.disposed) ep.clearPrefetchTriggered();
+      if (!ep.disposed) ep.clearPrefetchTriggered();
     }
   }
 
@@ -3420,7 +3603,7 @@
     if (!captionUrl && !subtitleUrl)
       log.warn('JP session has no EN subtitle/caption track — other languages may still be available.');
 
-    currentEp()?.setCachedJpData(jpGuid, captionUrl, subtitleUrl, jpRow);
+    ep?.setCachedJpData(jpGuid, captionUrl, subtitleUrl, jpRow);
     return { captionUrl, subtitleUrl, jpRow, fetchFailed: false };
   }
 
@@ -3464,11 +3647,12 @@
 
       // Store the complete row in the catalog indexed by this session's audio locale.
       const sessionAudio = data.audioLocale ?? targetLocale;
-      storeSessionSubs(sessionAudio, sessionSubs, PLAYBACK.captionLocales(data));
+      if (ep?.disposed || (ep && ep !== currentEp())) return { url: null, fetchFailed: true, rateLimited: false };
+      ep?.catalog.recordSession(sessionAudio, sessionSubs, PLAYBACK.captionLocales(data));
       log.info(`${sessionAudio} session subtitle locales [${Object.keys(sessionSubs).join(', ') || 'none'}]`);
 
       const url = sessionSubs[targetLocale] ?? null;
-      if (url) currentEp()?.setCachedSrcUrl(guid, targetLocale, url);
+      if (url) ep?.setCachedSrcUrl(guid, targetLocale, url);
       return { url, fetchFailed: false, rateLimited: false };
     } catch (e) {
       // A bare "Failed to fetch" during a background probe is benign and common
@@ -3565,6 +3749,7 @@
     return pri;
   }
 
+  let signStart = 0;
   function pushSignLayer() {
     let ass = null;
     _signsViaCss = false;
@@ -3588,7 +3773,8 @@
     // null token and rejects every sign push.  Setting it right before the post
     // guarantees the isolated world sees a live, matching token.
     try { document.documentElement.setAttribute(PROTOCOL.ATTR.TOGGLE_TOKEN, TOGGLE_TOKEN); } catch (_) {}
-    try { window.postMessage({ type: PROTOCOL.POST.SIGN_ASS, token: TOGGLE_TOKEN, ass }, window.location.origin); } catch (_) {}
+    signStart = featureStart();
+    try { window.postMessage({ type: PROTOCOL.POST.SIGN_ASS, token: TOGGLE_TOKEN, ass, signStart }, window.location.origin); } catch (_) {}
   }
   function setSignSource(raw) { _signRawAss = raw || null; pushSignLayer(); }
   // Wrap overlayActive writes so the libass sign layer follows on/off (it shows
@@ -3766,7 +3952,8 @@
       // fall through — `want` now resolves to a different file; re-evaluate
     }
     const prev = _secState;
-    _secState = { guid: ep.guid, want, primary };
+    const requestState = { guid: ep.guid, want, primary };
+    _secState = requestState;
     if (!want || want === primary) { ep.setSecondaryCues([]); setSecondaryRaw(null); renderer.invalidate(); return; }
     // Custom sources (uploads / machine translations) are already in memory, so
     // load synchronously from the registry — no fetch, no extra MT quota spent.
@@ -3780,7 +3967,8 @@
     }
     // A pure primary-source change (same episode, same want) keeps the cues.
     if (prev.guid === ep.guid && prev.want === want && ep.secondaryCues.length) return;
-    ep.setSecondaryCues([]);                          // clear stale while loading
+    ep.setSecondaryCues([]);
+    setSecondaryRaw(null);
     const reqKey = ep.guid + '|' + want;
     // Empty/failed fetch: re-open _secState so a later tick retries, but cap the
     // attempts so a dialogue-only/absent/404 locale converges instead of looping.
@@ -3790,7 +3978,7 @@
       _secState = { guid: null, want: null, primary: null };        // re-evaluate next tick
     };
     fetchCuesForLocale(ep, want).then((r) => {
-      if (ep.disposed || currentEp() !== ep) return;
+      if (_secState !== requestState || ep.disposed || currentEp() !== ep) return;
       if (resolveEffectiveSecondary(ep) !== want) return;        // changed again mid-fetch
       // Primary may have been switched to `want` while the fetch was in
       // flight — committing would double every line, and the memo key would
@@ -3817,7 +4005,7 @@
       renderer.invalidate();
       onTimeUpdate();
     }).catch(() => {
-      if (ep.disposed) return;
+      if (_secState !== requestState || ep.disposed || currentEp() !== ep) return;
       ep.setSecondaryCues([]); setSecondaryRaw(null);
       retryOrGiveUp();
     });
@@ -3866,6 +4054,7 @@
   // localeHasContent).
   function localeHasSub(ep, loc) {
     if (!ep || !loc) return false;
+    if (loc === 'official-ja-JP') return !!ep.catalog.urlFor('ja-JP');
     if (loc === 'ja-JP') {
       if (ep.jpCaptionUrl || ep.jpSubtitleUrl) return true;
       if (ep.catalog.entries?.().some(([s]) => s === 'ja-JP')) return false;
@@ -3874,13 +4063,24 @@
     return ep.catalog.availability(loc) !== false;
   }
 
+  function learningLanguages(ep) {
+    // Plan with text languages, then resolve each one to its actual track ID.
+    const tracks = new Map();
+    for (const track of subtitleTracks(ep)) {
+      if (!localeHasSub(ep, track)) continue;
+      const lang = SETTINGS.sourceLanguage(track);
+      if (!tracks.has(lang) || track === lang) tracks.set(lang, track);
+    }
+    return tracks;
+  }
   function learningInfo() {
     const ep = currentEp();
     const audio = ep ? ep.catalog.currentAudio() : null;
     // Subtitle availability, not dub presence: versions() lists every audio
     // dub, so checking it was vacuously true for the playing dub and the
     // "can't match your audio" fallback could never render.
-    const hasSub = !!(ep && audio && localeHasSub(ep, audio));
+    const tracks = ep && learningLanguages(ep);
+    const hasSub = !!tracks?.has(audio);
     const native = getNativePref();
     return {
       audioLocale: audio || '',
@@ -3889,7 +4089,7 @@
       native,
       // Whether the viewer's language is actually on THIS episode — so the CTA
       // doesn't promise a second band ("with Deutsch below") that can't load.
-      nativeAvailable: !!(ep && native && localeHasSub(ep, native)),
+      nativeAvailable: !!tracks?.has(native),
     };
   }
 
@@ -3902,21 +4102,21 @@
     const audio   = ep.catalog.currentAudio();
     // planLearningMode expects SUBTITLE locales; filter the version list down
     // to what's actually pickable so the audio-match promise is honest.
-    const locales = ep.catalog.versions().map((v) => v.locale)
-      .filter((l) => localeHasSub(ep, l));
+    const tracks = learningLanguages(ep);
+    const locales = [...tracks.keys()];
     const plan    = LEARN.planLearningMode({ audioLocale: audio, locales, native });
     markLearnHintSeen();   // an explicit pick means the feature's been found
     // Set the primary first (it (re)activates the overlay), then the secondary,
     // so maybeLoadSecondary keys off the freshly-set primary.
-    if (plan.primary) selectSource(plan.primary);
-    selectSecondary(plan.secondary || '');
+    if (plan.primary) selectSource(tracks.get(plan.primary));
+    selectSecondary(tracks.get(plan.secondary) || '');
     if (plan.audioMatched) {
       log.info(`Learning mode: primary=[${plan.primary}] secondary=[${plan.secondary}] nativeAvail=${plan.nativeAvailable}.`);
       // Audio matched but the viewer's language isn't on this episode — the
       // stack degrades to the spoken-language sub alone; say so instead of
       // leaving them wondering where the second band went.
       if (!plan.nativeAvailable && native) {
-        UI.showToast({ host: toastHost(), text: t("{native} isn't available on this episode — showing {audio} only", { native: t(LOCALE_LABELS[native] ?? native), audio: t(audioLabel(audio)) }), duration: 4000 });
+        UI.showToast({ host: toastHost(), text: t("{native} isn't available on this episode — showing {audio} only", { native: t(audioLabel(native)), audio: t(audioLabel(audio)) }), duration: 4000 });
       }
     } else {
       log.info(`Learning mode: no audio-matched sub (audio=[${audio || '?'}]) — primary=[${plan.primary}].`);
@@ -3939,7 +4139,7 @@
     if (!audio) return;
     const native = getNativePref();
     if (audio === native) return;                                       // no learning gap
-    if (!ep.catalog.versions().some((v) => v.locale === audio)) return; // no audio-matched sub
+    if (!learningLanguages(ep).has(audio)) return;
     markLearnHintSeen();
     UI.showToast({
       host:     toastHost(),
@@ -3976,7 +4176,14 @@
     syncTimingForEp(ep);
     const offset  = priOffset();          // primary band (dialogue + signs)
     const secOff  = secOffset();          // secondary band, nudged independently
-    const t = videoEl.currentTime;
+    const start = featureStart();
+    if (signStart !== start) pushSignLayer();
+    const t = videoEl.currentTime - start;
+    if (t < 0) {
+      wasShowingLine = false;
+      renderer.hide();
+      return;
+    }
     const priAll = ep.cuesAt(t, offset);
     const secAll = ep.secondaryCues.length ? ep.secondaryCuesAt(t, secOff) : [];
     // isShowDialogue() hides just the primary spoken-line band (signs + the
@@ -4019,12 +4226,12 @@
     if (!cues || !cues.length) return;
     syncTimingForEp(ep);
     const offset = priOffset();
-    const now = videoEl.currentTime + offset;
+    const now = featureTime() + offset;
     let target = cues[0].start;
     for (let i = cues.length - 1; i >= 0; i--) {
       if (cues[i].start < now - 0.4) { target = cues[i].start; break; }
     }
-    try { videoEl.currentTime = Math.max(0, target - offset); } catch (_) {}
+    try { videoEl.currentTime = featureStart() + Math.max(0, target - offset); } catch (_) {}
     if (videoEl.paused) videoEl.play().catch(() => {});
     wasShowingLine = false;  // re-arm study auto-pause for the replayed line
   }
@@ -4036,7 +4243,7 @@
     if (!ep || !videoEl) return;
     syncTimingForEp(ep);
     const offset = priOffset();
-    const text = ep.cuesAt(videoEl.currentTime, offset)
+    const text = ep.cuesAt(featureTime(), offset)
       .filter((c) => !c.pos)
       .map((c) => c.text)
       .join('\n')
@@ -4092,6 +4299,7 @@
     if (!videoEl) return;
     videoEl.addEventListener('timeupdate', onTimeUpdate);
     videoEl.addEventListener('seeked', onVideoSeeked);
+    videoEl.addEventListener('durationchange', onTimeUpdate);
     videoEl.addEventListener('pause',  onVideoPause);
     videoEl.addEventListener('play',   onVideoPlay);
     renderer.setSelectable(videoEl.paused);  // activated while already paused
@@ -4102,6 +4310,7 @@
     if (videoEl) {
       videoEl.removeEventListener('timeupdate', onTimeUpdate);
       videoEl.removeEventListener('seeked', onVideoSeeked);
+      videoEl.removeEventListener('durationchange', onTimeUpdate);
       videoEl.removeEventListener('pause',  onVideoPause);
       videoEl.removeEventListener('play',   onVideoPlay);
     }
@@ -4426,8 +4635,6 @@
 
     if (ep.disposed || ep !== currentEp() || isCancelled?.()) return { ok: false, kind: 'cancelled', lang };
     let cues = parseSubtitles(rawText, url);
-    ep.setOriginalCues(cues);
-    setSignSource(rawText);  // hand the \pos typeset signs to libass (no-op for VTT / sign-less)
     const fmt = rawText.trimStart().startsWith('[Script Info]') ? 'ASS' : 'VTT';
     log.info(`Parsed ${cues.length} cues (${fmt}).`);
 
@@ -4444,20 +4651,20 @@
 
       onScanning?.(lang);
 
-      const replacement = await tryAlternateSession(lang);
+      const replacement = await tryAlternateSession(catalogLocale(lang), ep);
       if (ep.disposed || ep !== currentEp() || isCancelled?.()) return { ok: false, kind: 'cancelled', lang };
       if (replacement) {
         const badUrl = url;
         cues = replacement.cues;
         url  = replacement.url;
         ep.setOriginalCues(cues);
-        ep.setCachedRawText(url, ep.getCachedRawText(url) ?? '');
+        setSignSource(replacement.rawText);
         ep.catalog.setValidation(lang, 'ok');
         // Point the catalog at the good copy too: otherwise the next playback
         // response computes urlFor() from the stale bad URL, sees it differ
         // from what's loaded, and the "Audio changed → reloading" block
         // bounces between the two on every playback refresh.
-        ep.catalog.replaceUrl(lang, badUrl, url);
+        ep.catalog.replaceUrl(catalogLocale(lang), badUrl, url);
         log.info(
           `Sub validation: replaced [${lang}] with copy from [${replacement.fromSession}] session.`
         );
@@ -4467,6 +4674,8 @@
       return { ok: false, kind: 'wrong-title', lang };
     }
 
+    ep.setOriginalCues(cues);
+    setSignSource(rawText);
     if (!ep.catalog.hasValidation(lang)) ep.catalog.setValidation(lang, 'ok');
     return { ok: true, cues, finalUrl: url, lang };
   }
@@ -4561,14 +4770,14 @@
         fetchedNativeLocale = srcLocale;
         const subBase = subUrlBase(subUrl);
         const fromRow = catalog.entries().find(
-          ([, row]) => subUrlBase(row[srcLocale]) === subBase
+          ([, row]) => subUrlBase(row[catalogLocale(srcLocale)]) === subBase
         )?.[0] ?? 'unknown';
         log.info(`Source subtitle [${srcLocale}] from [${fromRow}] session.`);
       } else {
         // Not yet in any captured session — lazily fetch the audio dub's session.
-        const v = catalog.versions().find(v => v.locale === srcLocale);
-        if (v?.guid) {
-          const result   = await fetchSubUrlForSource(v.guid, srcLocale, ep.authHeaders);
+        const guid = subtitleSession(ep, srcLocale);
+        if (guid) {
+          const result = await fetchSubUrlForSource(guid, catalogLocale(srcLocale), ep.authHeaders);
           if (seq !== _activateSeq || ep.disposed || ep !== currentEp()) return;
           subUrl         = result.url ?? getSubtitleUrl(srcLocale);
           fetchedNativeLocale = subUrl ? srcLocale : null;
@@ -4698,9 +4907,15 @@
             ep.clearJpUrls();
             ep.clearPrefetchTriggered();
           } else {
-            catalog.evictUrl(srcLocale);
-            const v = catalog.versions().find(v => v.locale === srcLocale);
-            if (v?.guid) ep.evictCachedSrcUrl(v.guid, srcLocale);
+            const key = catalogLocale(srcLocale);
+            const guid = subtitleSession(ep, srcLocale);
+            if (guid) {
+              ep.evictCachedSrcUrl(guid, key);
+              // Refresh from the session that supplied this URL, including subtitle-only languages.
+              catalog.evictUrl(key);
+              await fetchSubUrlForSource(guid, key, ep.authHeaders);
+              if (seq !== _activateSeq || ep.disposed || ep !== currentEp()) return;
+            }
           }
           const detail = result.kind === 'fetch-failed' ? `HTTP ${result.status}` : result.message;
           log.error(`Subtitle fetch failed: ${detail}`);
@@ -5344,6 +5559,13 @@
         // Soft-sub maps (older player rendered from these).
         data.captions  = {};
         data.subtitles = {};
+        // The stitched player can select a burned-in variant directly from
+        // the main segment, independently of the top-level hardSubs map.
+        if (Array.isArray(data.stitchedElements)) {
+          for (const part of data.stitchedElements) {
+            if (part?.type === 'main' && Array.isArray(part.textTracks)) part.textTracks = [];
+          }
+        }
         // The newer player serves HARDSUBBED video — the subtitle is burned into
         // the picture, picked from this hardSubs map by the viewer's subtitle
         // preference (or served directly as data.url when burnedInLocale is set).
@@ -5371,6 +5593,7 @@
     if (Object.keys(authHdrs).length) ep.setCapturedAuth(authHdrs);
     try {
       const watchingJP = data.audioLocale === 'ja-JP';
+      ep.mainWindow = mainWindow(data);
       ep.setCurrentAudio(data.audioLocale ?? null);
       const currentAudio = ep.catalog.currentAudio();
       updateActiveInfo();
@@ -5404,7 +5627,9 @@
       // A Japanese session is already the source of truth, even when CR omits
       // versions. Reuse its tracks instead of opening a second playback session.
       const jpVersion = PLAYBACK.jpVersion(data) || (watchingJP ? { guid: requestGuid } : null);
+      ep._autoSubtitlePlayback = { guid: requestGuid, jpGuid: jpVersion?.guid || ep.getMappedJpGuid?.() || null };
       if (watchingJP) {
+        ep._autoSubtitleJpGuid = ep._autoSubtitlePlayback.jpGuid;
         ep.setJpGuid(requestGuid);
         ep.setJpUrls(PLAYBACK.pickEn(data.captions), PLAYBACK.pickEn(data.subtitles));
       }
@@ -5519,7 +5744,7 @@
         log.info('EN session cleanup registered.');
       }
 
-      if (!ep.jpCaptionUrl && !ep.jpSubtitleUrl) {
+      if (ep._autoSubtitleJpGuid !== jpVersion.guid) {
         // Fetch subtitles in the background without restarting the video.
         maybePrefetch().catch(() => {});
         scheduleSettle();

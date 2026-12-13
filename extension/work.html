@@ -25,6 +25,12 @@
     <section id="episode-reference" hidden>
       <h2>本集实际翻译资料</h2>
       <p id="episode-reference-status" class="meta" role="status" aria-live="polite"></p>
+      <div id="prepared-analysis" hidden>
+        <h3>本集自动分析资料</h3>
+        <dl><dt>背景与已知关系</dt><dd id="prepared-context" translate="no" data-i18n-ignore></dd>
+          <dt>对白风格</dt><dd id="prepared-tone" translate="no" data-i18n-ignore></dd></dl>
+        <h3>本集分析建议术语</h3><pre id="prepared-terms" translate="no" data-i18n-ignore></pre>
+      </div>
       <details id="review-details" open hidden>
         <summary>实际使用的作品资料与词表</summary>
         <dl>
@@ -95,7 +101,7 @@
           </div>
         </section>
         <section>
-          <h2>已确认的作品资料（可编辑）</h2>
+          <h2 id="editor-heading">已确认的作品资料（可编辑）</h2>
           <label for="context">背景与已知关系</label>
           <textarea id="context" data-i18n-ignore rows="4" maxlength="1500"></textarea>
           <label for="tone">对白风格</label>

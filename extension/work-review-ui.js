@@ -16,7 +16,7 @@
   }
   self.CRSubFix.workReviewUI = function (api) {
     const { el } = api;
-    let runs = [], pending = false, edited = false, page = 0;
+    let runs = [], analysis = null, pending = false, edited = false, page = 0;
     const node = (tag, text, className) => {
       const n = document.createElement(tag);
       n.setAttribute('data-i18n-ignore', '');
@@ -90,6 +90,12 @@
       const h = api.state()?.snapshot?.hint;
       el('episode-reference').hidden = !h;
       el('review-details').hidden = !run;
+      el('prepared-analysis').hidden = !analysis;
+      if (analysis) {
+        bind(el('prepared-context'), () => analysis?.context || t('未提供'));
+        bind(el('prepared-tone'), () => analysis?.tone || t('未提供'));
+        el('prepared-terms').textContent = JSON.stringify(analysis.episodeTerms || {}, null, 2);
+      }
       el('episode-reference-status').dataset.error = 'false';
       bind(el('episode-reference-status'), () => {
         if (!h) return '';
@@ -198,7 +204,10 @@
       let expired = false;
       try {
         const key = el('review-runs').value;
-        runs = (await api.load()).runs;
+        const result = await api.load();
+        runs = result.runs;
+        analysis = result.analysis;
+        api.showAnalysis(analysis);
         el('review-runs').replaceChildren(...runs.map(r => bind(new Option('', r.key), () =>
           `${new Date(r.updated).toLocaleString()} · ${r.info.source} → ${r.info.target} · ${r.info.profile?.title || t('无作品资料')}`)));
         if (runs.some(r => r.key === key)) el('review-runs').value = key;
@@ -213,6 +222,8 @@
         pending = false;
         if (expired) {
           runs = [];
+          analysis = null;
+          el('prepared-analysis').hidden = true;
           el('review-runs').replaceChildren();
           el('review-rows').replaceChildren();
           el('review-details').hidden = true;

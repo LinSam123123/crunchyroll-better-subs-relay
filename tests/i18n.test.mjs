@@ -61,6 +61,28 @@ test('public interface language setting cannot change subtitle target or relay c
   assert.equal(invalid.ok, false); assert.equal(b.local.uiLanguage, 'ja');
 });
 
+test('subtitle target follows the explicit interface or the first supported browser language', async () => {
+  const b = background();
+  const get = () => b.send('MT_GET_CONFIG', {});
+  b.ctx.navigator = { languages: ['nl-NL', 'es-MX', 'en-US'] };
+  assert.equal((await get()).targetPreference, 'auto');
+  assert.equal((await get()).target, 'es-419');
+  b.ctx.navigator.languages = ['fr-CA', 'ja-JP'];
+  assert.equal((await get()).target, 'fr-FR');
+  b.ctx.navigator.languages = ['zh-Hant-HK'];
+  assert.equal((await get()).target, 'zh-TW');
+  b.ctx.navigator.languages = ['zh-Hans-HK'];
+  assert.equal((await get()).target, 'zh-CN');
+  b.ctx.navigator.languages = ['nl-NL'];
+  assert.equal((await get()).target, 'en-US');
+  b.local.uiLanguage = 'ja';
+  assert.equal((await get()).target, 'ja-JP');
+  b.local.mtTarget = 'pt-PT';
+  assert.equal((await get()).target, 'pt-PT');
+  assert.equal((await b.send('SET_PUBLIC_SETTING', { key: 'mtTarget', value: 'auto' }, b.content)).ok, true);
+  assert.equal((await get()).target, 'ja-JP');
+});
+
 test('bundled catalogs cover all four locales and preserve substitution slots', () => {
   const ctx = context(); load(ctx, 'lib/i18n.js');
   for (const name of ['translation', 'subtitles', 'work', 'player']) {

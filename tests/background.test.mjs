@@ -9,6 +9,26 @@ async function configured(options = {}) {
     provider: 'relay', configTag: app.local.mtConfigTag });
   return app;
 }
+test('listed source tracks reach the provider with the language of the subtitle text', async () => {
+  const app = await configured();
+  for (const [source, language] of [['es-419', 'Latin American Spanish'], ['official-ja-JP', 'Japanese'], ['ja-JP', 'English']]) {
+    assert.equal((await app.send('MT_SAVE_CONFIG', savePayload({ source }))).ok, true, source);
+    const result = await app.send('MT_TRANSLATE', { ...app.request(), source }, app.content);
+    assert.equal(result.ok, true, source + ': ' + result.error);
+    const call = app.calls.filter(c => Array.isArray(c) && c[0] === 'fetch').at(-1);
+    assert.equal(JSON.parse(JSON.parse(call[2].body).messages[1].content).source_language, language);
+  }
+});
+
+test('numeric region playback routes share translation and progress identity checks', async () => {
+  const app = await configured();
+  const sender = { ...app.content, url: 'https://www.crunchyroll.com/es-419/watch/ABC/title' };
+  const progress = { action: 'get', key: 'fixture', guid: 'ABC', total: 1, configTag: app.local.mtConfigTag };
+  assert.equal((await app.send('MT_TRANSLATE', app.request(), sender)).ok, true);
+  assert.equal((await app.send('MT_PROGRESS', progress, sender)).ok, true);
+  assert.equal((await app.send('MT_PROGRESS', { ...progress, guid: 'OLD' }, sender)).error, 'SENDER_NOT_ALLOWED');
+});
+
 test('storage restrictions precede secrets; failure closes off reading and saving', async () => {
   const app = background();
   await app.send('MT_GET_CONFIG');

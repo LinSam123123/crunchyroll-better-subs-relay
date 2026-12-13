@@ -61,7 +61,7 @@
   // Drain each in-flight group before reporting failure or lowering concurrency.
   async function runBatches(batches, { concurrency = 1, retries = 2, rateWait = 20000, pace = 0,
     stopped, send, accept, report = () => {}, sleep, priority: rank = () => 0, warmStart = false,
-    paused = () => false }) {
+    paused = () => false, canAccept = () => !stopped() }) {
     const pending = batches.map((indices, id) => ({ indices, id, attempt: 0 }));
     let limit = Math.min(2, Math.max(1, concurrency)), error = null;
     let cooldown = 0;
@@ -80,7 +80,7 @@
           if (res.ok && (!Array.isArray(res.translations) || res.translations.length !== job.indices.length)) {
             res = { ok: false, error: 'ITEM_COUNT_MISMATCH' };
           }
-          if (res.ok && !stopped()) await accept(job.indices, res.translations);
+          if (res.ok && canAccept()) await accept(job.indices, res.translations);
         } catch (e) {
           res = { ok: false, error: /^[A-Z][A-Z0-9_]*$/.test(e?.message || '') ? e.message : 'CLIENT_ERROR' };
         }

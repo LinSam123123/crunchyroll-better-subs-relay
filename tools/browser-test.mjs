@@ -73,6 +73,7 @@ const server = http.createServer(async (req, res) => {
   if (statusCode !== 200) return res.end('{"error":"test"}');
   const payload = JSON.parse(req.url.endsWith('/responses') ? body.input : body.messages[1].content);
   if (payload.task === 'anime-episode-context') {
+    if (payload.episode === 31) await new Promise(resolve => setTimeout(resolve, 32000));
     if (payload.episode === 32) await new Promise(resolve => setTimeout(resolve, 2600));
     const text = JSON.stringify({ context: `Context for episode ${payload.episode}`, tone: '', glossary: {} });
     return res.end(JSON.stringify(req.url.endsWith('/responses')
@@ -279,6 +280,28 @@ try {
     await new Promise(resolve => setTimeout(resolve, 1200));
     await route.fulfill({ contentType: 'text/vtt', body: sourceVtt });
   });
+  let releaseChineseCatalog;
+  let markChineseCatalogStarted;
+  const chineseCatalogStarted = new Promise(resolve => { markChineseCatalogStarted = resolve; });
+  const chineseCatalogReady = new Promise(resolve => { releaseChineseCatalog = resolve; });
+  await browser.route('**/playback/v4/*/web/chrome/play', async route => {
+    const id = new URL(route.request().url()).pathname.split('/')[3];
+    if (id === 'ZHJP') {
+      markChineseCatalogStarted();
+      await chineseCatalogReady;
+    }
+    return route.fulfill({ json: {
+      audioLocale: id === 'ZHDUB' ? 'en-US' : 'ja-JP',
+      versions: id === 'ZHDUB' ? [{ audio_locale: 'ja-JP', guid: 'ZHJP' }] : [],
+      subtitles: { 'en-US': 'https://www.crunchyroll.com/offline-test.vtt',
+        ...(id === 'ZHJP' ? { 'zh-TW': 'https://www.crunchyroll.com/official-chinese.vtt' } : {}),
+        ...(id === 'OFFICIALJA' ? { 'ja-JP': 'https://www.crunchyroll.com/official-japanese.vtt' } : {}) },
+    } });
+  });
+  await browser.route('**/official-chinese.vtt', route => route.fulfill({ contentType: 'text/vtt',
+    body: sourceVtt.replace('First subtitle.', '官方中文字幕') }));
+  await browser.route('**/official-japanese.vtt', route => route.fulfill({ contentType: 'text/vtt',
+    body: sourceVtt.replace('First subtitle.', '公式の日本語字幕') }));
   const seedPlayer = (subtitleUrl = 'https://www.crunchyroll.com/offline-test.vtt') => watch.evaluate(url => {
     const ep = window.CRSubFix.episode.current();
     ep.catalog.recordSession('ja-JP', { 'en-US': url });
@@ -944,7 +967,7 @@ try {
   await page.locator('#workModel').fill('mock-episode-analysis');
   await page.locator('#workReasoning').selectOption('minimal');
   await page.locator('#workTier').selectOption('priority');
-  await page.locator('#workTimeout').fill('2');
+  await page.locator('#workTimeout').fill('60');
   await page.locator('#save').click();
   await page.waitForFunction(() => document.getElementById('status').textContent === '已保存。');
   await page.reload();
@@ -953,7 +976,7 @@ try {
   assert.equal(await page.locator('#workModel').inputValue(), 'mock-episode-analysis');
   assert.equal(await page.locator('#workReasoning').inputValue(), 'minimal');
   assert.equal(await page.locator('#workTier').inputValue(), 'priority');
-  assert.equal(await page.locator('#workTimeout').inputValue(), '2');
+  assert.equal(await page.locator('#workTimeout').inputValue(), '60');
   const requestsSince = index => requests.slice(index).map(({ body }) => ({
     body, input: JSON.parse(body.input || body.messages[1].content),
   }));
@@ -977,6 +1000,7 @@ try {
     }, { guid, number });
     await watch.waitForFunction(guid => window.CRSubFix.episode.current()?.guid === guid, guid);
     await seedPlayer();
+    await watch.evaluate(guid => fetch('/playback/v4/' + guid + '/web/chrome/play').then(r => r.json()), guid);
     await watch.evaluate(text => {
       const ep = window.CRSubFix.episode.current();
       ep.setCachedRawText('https://www.crunchyroll.com/offline-test.vtt', text);
@@ -986,6 +1010,14 @@ try {
     }, sourceVtt);
   }
   const beforeEpisodeWork = requests.length;
+  await worker.evaluate(async () => {
+    const { mtWorkProfiles: db } = await chrome.storage.local.get('mtWorkProfiles');
+    const prior = { key: 'fixture-series', revision: 'fixture-revision', target: 'zh-CN', title: 'Episode Analysis Fixture',
+      aliases: '', context: 'Previous episode background', tone: 'Previous tone', glossary: {} };
+    db.profiles.push(prior);
+    db.bindings['series:ANALYSIS-SHOW:zh-CN'] = prior.key;
+    await chrome.storage.local.set({ mtWorkProfiles: db });
+  });
   await episodeWithMetadata(31);
   await expectRequestCount(beforeEpisodeWork + 1);
   const [prefetch] = requestsSince(beforeEpisodeWork);
@@ -995,7 +1027,7 @@ try {
   assert.deepEqual(prefetch.body.reasoning, { effort: 'minimal' });
   assert.equal(prefetch.body.service_tier, 'priority');
   await runStream();
-  await watch.locator('#cr-bsub-progress[data-state="complete"]').waitFor();
+  await watch.locator('#cr-bsub-progress[data-state="complete"]').waitFor({ timeout: 45000 });
   assert.equal(requests.length, beforeEpisodeWork + 2);
   const [, analyzedTranslation] = requestsSince(beforeEpisodeWork);
   assert.equal(analyzedTranslation.input.work_context.context, 'Context for episode 31');
@@ -1009,9 +1041,16 @@ try {
   const episodeWorkPage = await episodeWorkOpened;
   await episodeWorkPage.locator('#review-context').waitFor();
   assert.equal(await episodeWorkPage.locator('#review-context').textContent(), 'Context for episode 31');
+  await episodeWorkPage.locator('#prepared-context').waitFor();
+  assert.equal(await episodeWorkPage.locator('#prepared-context').textContent(), 'Context for episode 31');
   assert.match(await episodeWorkPage.locator('#episode-reference-status').textContent(), /ANALYSIS31.*本集自动分析/);
-  assert.equal(await episodeWorkPage.locator('#context').inputValue(), '');
+  assert.equal(await episodeWorkPage.locator('#context').inputValue(), 'Context for episode 31');
+  await episodeWorkPage.locator('#context').fill('User is editing this draft');
+  await episodeWorkPage.locator('#review-refresh').click();
+  assert.equal(await episodeWorkPage.locator('#context').inputValue(), 'User is editing this draft');
+  await page.locator('#workTimeout').fill('2');
   await page.locator('#autoTranslate').check();
+  assert.equal(await page.locator('#autoOtherChinese').isChecked(), true);
   await page.locator('#save').click();
   await page.waitForFunction(() => document.getElementById('status').textContent === '已保存。');
   const beforeSlowEpisodeWork = requests.length;
@@ -1021,16 +1060,88 @@ try {
   const [slow, fallback] = requestsSince(beforeSlowEpisodeWork);
   assert.equal(slow.input.task, 'anime-episode-context');
   assert.equal(slow.input.episode, 32);
-  assert.equal(fallback.input.work_context, undefined);
+  assert.equal(fallback.input.work_context?.context || '', '');
   assert.equal(requests.length, beforeSlowEpisodeWork + 2);
   await episodeWorkPage.locator('#review-refresh').click();
   await episodeWorkPage.waitForFunction(() => document.getElementById('episode-reference-status').dataset.error === 'true');
   assert.equal(await episodeWorkPage.locator('#review-details').isHidden(), true);
   await episodeWorkPage.close();
   assert.equal(requests.length, beforeSlowEpisodeWork + 2);
+  await watch.waitForFunction(() => document.documentElement.getAttribute('data-cr-mt-auto') === 'true');
+  const beforeLateChinese = requests.length;
+  await watch.evaluate(async () => {
+    history.pushState({}, '', '/watch/ZHDUB/offline');
+    await fetch('/playback/v4/ZHDUB/web/chrome/play').then(response => response.json());
+  });
+  await chineseCatalogStarted;
+  try {
+    await new Promise(resolve => setTimeout(resolve, 400));
+    assert.equal(requests.length, beforeLateChinese, 'wait for the original-audio subtitle catalog');
+  } finally {
+    releaseChineseCatalog();
+  }
+  await watch.waitForFunction(() => CRSubFix.episode.current()?.activeSource() === 'zh-TW'
+    && CRSubFix.episode.current()?.originalCues[0]?.text === '官方中文字幕');
+  await expectRequestCount(beforeLateChinese + 1);
+  assert.equal(requestsSince(beforeLateChinese)[0].input.task, 'anime-episode-context');
+  // Exercise the next episode with automatic translation off but analysis still enabled.
+  await worker.evaluate(() => chrome.storage.local.set({ mtAutoTranslate: false }));
+  await page.locator('#target').selectOption('auto');
+  await page.locator('#save').click();
+  await watch.waitForFunction(() => document.documentElement.getAttribute('data-cr-mt-target') === 'auto');
+  await worker.evaluate(() => chrome.storage.local.set({ uiLanguage: 'ja', mtAutoTranslate: false }));
+  await watch.waitForFunction(() => document.documentElement.getAttribute('data-cr-ui-language') === 'ja'
+    && document.documentElement.getAttribute('data-cr-mt-auto') === 'false');
+  const beforeOfficialJapanese = requests.length;
+  await watch.evaluate(async () => {
+    const script = document.getElementById('qa-episode');
+    script.textContent = JSON.stringify({ '@type': 'TVEpisode', url: '/watch/OFFICIALJA/offline',
+      episodeNumber: 34, partOfSeason: { seasonNumber: 1 }, partOfSeries: { name: 'Official fixture' } });
+    history.pushState({}, '', '/watch/OFFICIALJA/offline');
+    await fetch('/playback/v4/OFFICIALJA/web/chrome/play').then(response => response.json());
+  });
+  await expectRequestCount(beforeOfficialJapanese + 1);
+  const japaneseAnalysis = requestsSince(beforeOfficialJapanese)[0].input;
+  assert.equal(japaneseAnalysis.task, 'anime-episode-context');
+  assert.equal(japaneseAnalysis.episode, 34);
+  assert.equal(japaneseAnalysis.target_language, 'ja-JP');
+  await worker.evaluate(() => chrome.storage.local.set({ mtAutoTranslate: true }));
+  await watch.waitForFunction(() => CRSubFix.episode.current()?.activeSource() === 'official-ja-JP'
+    && CRSubFix.episode.current()?.originalCues[0]?.text === '公式の日本語字幕');
+  await watch.locator('#cr-bsub-menu-btn').click();
+  await (await uiText(watch, 'Manage')).click();
+  const openedReference = browser.waitForEvent('page');
+  await (await uiText(watch, '作品资料…')).click();
+  const reference = await openedReference;
+  await reference.waitForFunction(() => !document.getElementById('prepared-analysis').hidden &&
+    document.getElementById('prepared-context').textContent === 'Context for episode 34');
+  assert.equal(await reference.locator('#review-details').isHidden(), true);
+  assert.equal(await reference.locator('#context').inputValue(), 'Context for episode 34');
+  assert.equal(requests.length, beforeOfficialJapanese + 1, 'official playback only requested episode analysis once');
+  await reference.close();
+  await worker.evaluate(() => chrome.storage.local.set({ uiLanguage: 'zh-Hans', mtAutoTranslate: false }));
+  await page.waitForFunction(() => document.documentElement.lang === 'zh-Hans');
   await page.locator('#clear').click();
   await page.waitForFunction(() => document.getElementById('status').textContent.includes('密钥已删除'));
   await watch.waitForFunction(() => document.documentElement.getAttribute('data-cr-mt-configured') === 'false');
+  await watch.evaluate(async () => {
+    history.pushState({}, '', '/watch/LATENAME/offline');
+    await fetch('/playback/v4/LATENAME/web/chrome/play');
+  });
+  await watch.waitForFunction(() => CRSubFix.episode.current()?.guid === 'LATENAME');
+  await watch.locator('#cr-bsub-menu-btn').click();
+  await (await uiText(watch, 'Manage')).click();
+  const openingLate = browser.waitForEvent('page');
+  await (await uiText(watch, '作品资料…')).click();
+  const latePage = await openingLate;
+  await latePage.waitForFunction(() => document.getElementById('detected').textContent.includes('未可靠识别'));
+  await watch.evaluate(() => {
+    document.getElementById('qa-episode').textContent = JSON.stringify({ '@type': 'TVEpisode',
+      url: '/watch/LATENAME/offline', episodeNumber: 35, partOfSeries: { name: 'Late series name', url: '/series/LATE' } });
+  });
+  await latePage.waitForFunction(() => document.getElementById('title').value === 'Late series name' &&
+    document.getElementById('detected').textContent.includes('Late series name'));
+  await latePage.close();
   const popup = await browser.newPage();
   await popup.goto(`chrome-extension://${extensionId}/popup.html`);
   await popup.locator('#sec-mt').evaluate(el => { el.open = true; });
@@ -1074,6 +1185,8 @@ try {
     'Model list selection and manual model ID remain usable when discovery returns 404',
     'Priority tier and optional short prompt persist and only apply to Quick translate',
     'Episode analysis prefetches on a manual SPA transition, uses independent model settings, and falls back on timeout during auto-translation',
+    'a delayed original-audio catalog can supply official Traditional Chinese without a translation request',
+    'following Japanese interface settings selects Japanese text even when English is available',
   ], network: 'localhost mock only; no real account or paid API', screenshots: [
     'translation-desktop.png', 'translation-mobile.png', 'popup.png',
     'player-translating.png', 'player-translated.png', 'player-error.png', 'player-progressive.png', 'translation-details.png',

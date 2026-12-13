@@ -8,6 +8,49 @@ An unofficial Crunchyroll subtitle extension for choosing official tracks, findi
 
 Based on [Better Subs for Crunchyroll](https://github.com/anitastic-pixel/Better-Subs-for-Crunchyroll), with thanks to its creator, anitastic-pixel. This fork is not an official release from Crunchyroll or the upstream author.
 
+## New in 2.7.0.46
+
+- Both subtitle tracks now follow the start of the episode when a playlist includes a promo. The delay resets on episode changes and when the player falls back to a stream without the promo.
+- With “Hide official subtitles” enabled, the player no longer picks a burned-in subtitle track from the main segment. The extension still prefers a matching official subtitle track.
+
+## New in 2.7.0.45
+
+- Automatic episode analysis can wait 2 to 120 seconds. The default is 20 seconds. Existing settings are preserved. The player labels analysis timeouts and subtitle translation time separately.
+
+## New in 2.7.0.44
+
+- With episode analysis enabled, opening Work Profile from the player fills the editable background and dialogue style with the current episode's analysis. Confirming the draft saves it for that episode.
+
+## New in 2.7.0.43
+
+- Translation supports official Japanese, Latin American Spanish, and subtitle tracks without a matching dub. Learning mode matches Japanese audio to Japanese text.
+- Switching secondary tracks ignores late results. SRT accepts whitespace-only separators and ASS skips individual events with invalid times.
+
+## New in 2.7.0.42
+
+- Autoplay waits for the episode number to change. An open Work Profile picks up a delayed series title, and switching back to a subtitle source restores that source's analysis.
+
+## New in 2.7.0.41
+
+- Autoplay checks which episode the page metadata belongs to. On resumed playback, Work Profile shows the current analysis alongside earlier translation records.
+- The player retries once if the extension cannot receive the episode analysis request.
+
+## New in 2.7.0.40
+
+- When automatic episode analysis is enabled, it also runs on autoplay or resumed playback with an official target-language track. Open Work Profile from the current player to see the result.
+
+## New in 2.7.0.39
+
+- The default translation target follows the extension's chosen interface language or the first supported browser language. A manually selected target takes priority.
+- Automatic translation prefers matching official subtitles and can use another regional variant of English, Spanish, or Portuguese. Using other official Chinese scripts remains configurable.
+
+## New in 2.7.0.38
+
+- Automatic translation waits for the subtitle catalog. It accepts other official Simplified or Traditional Chinese tracks by default when the target is Chinese. You can turn this off in translation settings.
+- Manually chosen tracks stay active while translation finishes. Translated tracks remain available in the subtitle menu.
+- Both renderers use the same translation for ASS signs. VTT parsing handles whitespace-only separators and decodes escaped cue text.
+- Cancelling a batch translation saves successful responses from requests already sent. Resume requests only missing cues.
+
 ## New in 2.7.0.37
 
 - Detect subtitles on Crunchyroll's `/playback/v4` and use a clean video stream when available to avoid overlapping subtitles.

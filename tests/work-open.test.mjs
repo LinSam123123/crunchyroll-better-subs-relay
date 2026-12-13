@@ -103,9 +103,10 @@ test('failed browser tab creation has an explicit error and removes the abandone
   assert.equal(result.error, 'WORK_OPEN_FAILED');
   assert.ok(!Object.keys(app.session).some(k => k.startsWith('mtWorkSnapshot:')));
 });
-test('invalidated extension context reports bridge failure synchronously instead of leaving the click unanswered', () => {
+test('invalidated extension context reports bridge failure instead of leaving the click unanswered', async () => {
   const replies = [];
-  const ctx = context({ data: { method: 'work-open' }, payload: {},
+  const ctx = context({ data: { method: 'work-open' }, payload: { guid: 'ABC' }, document: {}, location: {},
+    CRSubFix: { episodeMetadata: { wait: async () => ({ guid: 'ABC' }) }, workProfiles: { hint: meta => meta } },
     MSG: { WORK_OPEN: 'WORK_OPEN' }, reply: value => replies.push(json(value)),
     chrome: { runtime: { sendMessage: () => { throw new Error('Extension context invalidated.'); } } } });
   const code = source('content.js');
@@ -113,5 +114,6 @@ test('invalidated extension context reports bridge failure synchronously instead
   const end = code.indexOf("    } else {\n      reply({ ok: false, error: 'unknown-method'", start);
   assert.ok(start > 0 && end > start);
   vm.runInContext(code.slice(start, end).replace(/^    } else if/, 'if') + '\n}', ctx);
+  await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(replies, [{ ok: false, error: 'BACKGROUND_UNAVAILABLE' }]);
 });

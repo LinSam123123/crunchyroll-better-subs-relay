@@ -116,6 +116,36 @@ test('episode analysis chooses its own model and reuses only current-episode con
   assert.equal(w.network.at(-1).input.work_context.context, 'A different scene');
   assert.equal(analysisCalls, 2);
 });
+test('confirming the new episode background keeps the series profile for other episodes', async () => {
+  const w = await setup();
+  const previous = await save(w);
+  const original = previous.profiles[0];
+  const p = { snapshot: w.snapshot, profile: { ...profile, context: 'Current festival' }, enabled: true, episodeOnly: true };
+  assert.equal((await w.app.send('WORK_SAVE', { ...p, key: original.key, revision: original.revision })).error, 'INVALID_WORK_PROFILE');
+  const saved = await w.app.send('WORK_SAVE', p);
+  assert.equal(saved.ok, true);
+  assert.notEqual(saved.selected, original.key);
+  assert.equal(saved.profiles.find(r => r.key === original.key).context, profile.context);
+  assert.equal(saved.profiles.find(r => r.key === saved.selected).episodeGuid, 'ABC');
+  w.changePage('NEXT');
+  const next = await w.app.send('WORK_CONTEXT', { guid: 'NEXT', workHint: hints }, w.app.content);
+  assert.equal(next.token, original.key + ':' + original.revision);
+});
+test('switching source back displays its cached episode analysis without another model request', async () => {
+  const w = await setup('chat-completions', async (_url, _init, input) =>
+    envelope(JSON.stringify({ context: input.source_language, tone: '', glossary: {} }), 'chat-completions'));
+  for (const source of ['en-US', 'de-DE', 'en-US']) {
+    const config = await w.app.send('MT_SAVE_CONFIG', savePayload({ apiKey: '', source, workEnabled: true,
+      episodeWork: { enabled: true } }));
+    assert.equal(config.ok, true);
+    const result = await w.app.send('WORK_CONTEXT', { guid: 'ABC', source, target: 'zh-CN', workHint: hints,
+      configTag: w.app.local.mtConfigTag, episodeSamples: ['Sample'] }, w.app.content);
+    assert.equal(result.episodeStatus, 'ready');
+    const review = await w.app.send('WORK_REVIEW_GET', { snapshot: w.snapshot });
+    assert.equal(review.analysis.context, source);
+  }
+  assert.equal(w.network.length, 2);
+});
 test('analysis timeout falls back to confirmed terms and the master switch skips work entirely', async () => {
   const w = await setup('chat-completions', async (_url, init, input) => {
     if (input.task === 'anime-episode-context') {
@@ -134,7 +164,9 @@ test('analysis timeout falls back to confirmed terms and the master switch skips
   assert.equal((await saveConfig(true)).ok, true);
   const result = await get();
   assert.equal(result.episodeStatus, 'fallback');
-  assert.equal((await get()).token, result.token);
+  assert.equal(result.episodeReason, 'EPISODE_WORK_TIMEOUT');
+  assert.equal(result.timeoutSeconds, 2);
+  assert.deepEqual(await get(), result);
   assert.equal(w.network.length, 1);
   assert.equal((await w.app.send('MT_TRANSLATE', request(w, result.token), w.app.content)).ok, true);
   assert.equal(w.network.at(-1).input.work_context.context, '');

@@ -52,10 +52,13 @@ const labels = { 'zh-CN': '简体中文', 'zh-TW': '繁体中文', 'en-US': '英
   'ja-JP': '日语', 'ko-KR': '韩语', 'de-DE': '德语', 'es-419': '西班牙语（拉美）', 'es-ES': '西班牙语',
   'fr-FR': '法语', 'pt-BR': '葡萄牙语（巴西）', 'pt-PT': '葡萄牙语（葡萄牙）', 'it-IT': '意大利语', 'ru-RU': '俄语' };
 el('source').add(new Option(t('自动选择'), ''));
+el('target').add(new Option('', 'auto'));
 for (const [code, label] of Object.entries(labels)) {
   el('source').add(new Option(t(code === 'ja-JP' ? '英语（日语音轨）' : label), code));
   el('target').add(new Option(t(label), code));
 }
+const japaneseSource = new Option(t(labels['ja-JP']), 'official-ja-JP');
+el('source').add(japaneseSource);
 let busy = false;
 let savedState = null;
 let modelsLoading = false;
@@ -116,9 +119,12 @@ function providerVisibility() {
 }
 function refreshUiLanguage() {
   el('source').options[0].textContent = t('自动选择');
+  japaneseSource.textContent = t(labels['ja-JP']);
+  const target = resolveTargetPreference('auto');
+  el('target').options[0].textContent = t('跟随语言设置（{language}）', { language: t(labels[target]) });
   for (const [index, [code, label]] of Object.entries(labels).entries()) {
     el('source').options[index + 1].textContent = t(code === 'ja-JP' ? '英语（日语音轨）' : label);
-    el('target').options[index].textContent = t(label);
+    el('target').options[index + 1].textContent = t(label);
   }
   el('timeoutLabel').textContent = t(el('provider').value === 'relay' && el('translationMode').value === 'episode-stream'
     ? '首段／空闲超时（秒）' : '超时（秒）');
@@ -128,6 +134,9 @@ function refreshUiLanguage() {
   }
   status(currentStatus.text, currentStatus.error, currentStatus.params);
   renderModelStatus();
+}
+function resolveTargetPreference(preference) {
+  return self.CRSubFix.settings.resolveTarget(preference, I.getPreference());
 }
 I.watch(refreshUiLanguage);
 I.ready.then(refreshUiLanguage);
@@ -142,10 +151,14 @@ function fill(state) {
   el('quickShortPrompt').checked = c.quickShortPrompt === true;
   el('glossary').value = Object.keys(c.glossary || {}).length ? JSON.stringify(c.glossary, null, 2) : '';
   el('timeout').value = c.timeoutMs / 1000;
+  if (state.source && !Array.from(el('source').options).some(option => option.value === state.source)) {
+    el('source').add(new Option(state.source, state.source));
+  }
   el('source').value = state.source;
-  el('target').value = state.target;
+  el('target').value = state.targetPreference ?? state.target;
   el('enabled').checked = state.enabled;
   el('autoTranslate').checked = state.autoTranslate === true;
+  el('autoOtherChinese').checked = state.autoOtherChinese !== false;
   el('workEnabled').checked = state.workEnabled === true;
   const work = R.workOptions(state.episodeWork);
   el('episodeWork').checked = work.enabled;
@@ -178,6 +191,7 @@ function payload() {
       quickDefault: el('quickDefault').checked, quickShortPrompt: el('quickShortPrompt').checked,
     }),
     apiKey: el('apiKey').value.trim(), enabled: el('enabled').checked, autoTranslate: el('autoTranslate').checked,
+    autoOtherChinese: el('autoOtherChinese').checked,
     workEnabled: el('workEnabled').checked, target: el('target').value, source: el('source').value,
     episodeWork: el('provider').value === 'relay' ? R.workOptions({
       enabled: el('episodeWork').checked, model: el('workModel').value,

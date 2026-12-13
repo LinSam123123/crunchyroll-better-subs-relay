@@ -56,8 +56,9 @@
     el('localProgress').hidden = false; el('localProgress').value = 0; render();
     preparationTimer = setTimeout(stop, 300000);
     try {
-      const source = savedState.source === 'ja-JP' ? 'en-US' : savedState.source || 'en-US';
-      await engine.prepare(source, savedState.target, value => { el('localProgress').value = value; });
+      const source = self.CRSubFix.settings.sourceLanguage(savedState.source) || 'en-US';
+      await engine.prepare(source, resolveTargetPreference(savedState.targetPreference ?? savedState.target),
+        value => { el('localProgress').value = value; });
       if (generation !== prepareGeneration) return;
       connect();
       message = 'Local engine ready. Keep this tab open and return to the player to translate.';

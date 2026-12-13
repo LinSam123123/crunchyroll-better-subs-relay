@@ -13,7 +13,7 @@ const patterns = [
   ['github-token', /(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})/],
   ['private-key', /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/],
   ['personal-path', /[A-Za-z]:[\\/](?:Users[\\/]|edge下载内容)/i],
-  ['private-test-host', /(?:api\.sam123123\.dpdns\.org|sam123123\.dpdns)/i],
+  ['private-test-host', /\b[a-z0-9-]+\.dpdns\b/i],
   ['signed-url', /https?:[^\s"'<>]+[?&](?:token|access_token|api_key|signature|X-Amz-Signature)=[A-Za-z0-9_%.-]{16,}/i],
 ];
 export function allowed(filename) {

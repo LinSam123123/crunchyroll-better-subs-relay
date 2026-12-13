@@ -78,7 +78,7 @@
     if (!EFFORTS.includes(reasoningEffort)) fail('INVALID_REASONING_EFFORT');
     if (!['', 'fast', 'priority'].includes(serviceTier)) fail('INVALID_SERVICE_TIER');
     return { enabled: input.enabled === true, model, reasoningEffort, serviceTier,
-      timeoutMs: integer(input.timeoutMs, 6000, 2000, 20000) };
+      timeoutMs: integer(input.timeoutMs, 20000, 2000, 120000) };
   }
   function requestOptions(cfg) {
     const effort = cfg.reasoningEffort;

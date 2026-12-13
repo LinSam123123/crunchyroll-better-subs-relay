@@ -49,7 +49,7 @@
   const panelStyle  = NS.CRSubFix.uiTheme.panel;
 
   function createSourceMenu({
-    getEpisode, isOverlayActive,
+    getEpisode, isOverlayActive, subtitleTracks,
     localeLabels = {},
     onSelectLocale, onTurnOff,
     onSelectCustom, onLoadFile, onRemoveCustom, onAdjustSync, onExport,
@@ -96,6 +96,7 @@
     // else routes through the catalog.
     function localeHasContent(ep, locale) {
       if (!ep) return false;
+      if (locale === 'official-ja-JP') return !!ep.catalog.urlFor('ja-JP');
       if (locale === 'ja-JP') {
         if (ep.jpCaptionUrl || ep.jpSubtitleUrl) return true;
         if (ep.catalog.entries?.().some(([s]) => s === 'ja-JP')) return false;
@@ -103,6 +104,7 @@
       }
       return ep.catalog.availability(locale);
     }
+
 
     // Display label for a locale row.  Appends "(CC)" when the pick will serve
     // the dub's own closed captions — the current audio's locale with a
@@ -526,7 +528,7 @@
         const audioLabel  = t(info.audioLabel || (audio ? (localeLabels[audio] ?? audio) : ''));
         const audioHasSub = !!info.audioHasSub;
         const native      = info.native || '';
-        const nativeLabel = t(localeLabels[native] ?? native);
+        const nativeLabel = t(native === 'ja-JP' ? 'Japanese' : localeLabels[native] ?? native);
         const nativeAvail = info.nativeAvailable !== false;   // undefined (old caller) → assume available
         const cur         = getSecondary?.() || '';
         const primary     = ep.activeSource() ?? 'ja-JP';
@@ -565,11 +567,11 @@
         menuEl.appendChild(makeRow('Off (single subtitle)', !cur, true, () => {
           close(); onSelectSecondary?.('');
         }, null, null));
-        for (const v of ep.catalog.versions()) {
-          if (v.locale === primary) continue;
-          const label = localeRowLabel(ep, v.locale);
-          menuEl.appendChild(makeRow(label, cur === v.locale, localeHasContent(ep, v.locale), () => {
-            close(); onSelectSecondary?.(v.locale);
+        for (const locale of subtitleTracks(ep)) {
+          if (locale === primary) continue;
+          const label = localeRowLabel(ep, locale);
+          menuEl.appendChild(makeRow(label, cur === locale, localeHasContent(ep, locale), () => {
+            close(); onSelectSecondary?.(locale);
           }, null, null));
         }
         // Custom sources (uploads / machine translations) are valid secondaries.
@@ -674,15 +676,15 @@
       list.style.scrollbarWidth = 'thin';
       list.style.scrollbarColor = 'rgba(255,255,255,0.28) transparent';
 
-      for (const v of ep.catalog.versions()) {
-        const label      = localeRowLabel(ep, v.locale);
-        const isActive   = on && (curLocale === v.locale);
-        const hasContent = localeHasContent(ep, v.locale);
+      for (const locale of subtitleTracks(ep)) {
+        const label      = localeRowLabel(ep, locale);
+        const isActive   = on && (curLocale === locale);
+        const hasContent = localeHasContent(ep, locale);
         // Catalog owns both the version list and per-locale validation status.
-        const validation = ep.catalog.validation(v.locale);
+        const validation = ep.catalog.validation(locale);
         list.appendChild(makeRow(label, isActive, hasContent, () => {
-          close(); onSelectLocale?.(v.locale);
-        }, validation, v.locale));
+          close(); onSelectLocale?.(locale);
+        }, validation, locale));
       }
       // Custom sources (uploads / MT) are selectable languages too — same list.
       for (const cs of customs) {

@@ -73,7 +73,8 @@
             <div><label for="source">默认原文</label><select id="source" data-i18n-ignore></select></div>
             <div><label for="target">默认译文</label><select id="target" data-i18n-ignore></select></div>
           </div>
-          <label class="check work-toggle"><input id="autoTranslate" type="checkbox">无外部字幕时自动翻译</label>
+          <label class="check work-toggle"><input id="autoTranslate" type="checkbox">没有可用字幕时自动翻译</label>
+          <label class="check work-toggle"><input id="autoOtherChinese" type="checkbox">自动翻译前接受其他简繁中文字幕</label>
           <div id="cloudTranslationFields">
           <label for="translationMode">翻译模式</label>
           <select id="translationMode"><option value="batch">分批翻译</option><option value="episode-stream">整集流式（实验）</option></select>
@@ -93,7 +94,7 @@
               <div><label for="workTier">作品资料中转加速</label><select id="workTier">
                 <option value="">关闭</option><option value="fast">Fast</option><option value="priority">Priority</option>
               </select></div>
-              <div><label for="workTimeout">自动分析等待上限（秒）</label><input id="workTimeout" type="number" min="2" max="20" step="1" value="6" required></div>
+              <div><label for="workTimeout">自动分析等待上限（秒）</label><input id="workTimeout" type="number" min="2" max="120" step="1" value="20" required></div>
             </div>
           </fieldset>
           <a href="work.html">已确认的作品资料</a>
@@ -120,6 +121,7 @@
     <footer><span id="cloudPrivacy">字幕文本仅发送至所选服务。</span><span id="localPrivacy" hidden>Local translation keeps subtitle text on this device.</span> <span>机器翻译可能有误。</span><br>密钥保存在此浏览器的扩展本地存储中，不同步。</footer>
   </main>
   <script src="lib/protocol.js"></script>
+  <script src="lib/settings-schema.js"></script>
   <script src="lib/relay.js"></script>
   <script src="lib/i18n.js"></script>
   <script src="lib/i18n-translation.js"></script>

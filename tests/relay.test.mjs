@@ -19,6 +19,11 @@ test('rejects invalid limits and model', () => {
   for (const patch of [{ batchSize: 0 }, { batchSize: 51 }, { maxChars: 12001 }, { timeoutMs: 120001 },
     { model: '' }, { protocol: 'other' }, { provider: 'other' }]) assert.throws(() => R.config({ ...config, ...patch }));
 });
+test('episode analysis preserves shorter settings and accepts waits up to two minutes', () => {
+  assert.equal(R.workOptions().timeoutMs, 20000);
+  for (const timeoutMs of [2000, 6000, 20000, 60000, 120000]) assert.equal(R.workOptions({ timeoutMs }).timeoutMs, timeoutMs);
+  assert.throws(() => R.workOptions({ timeoutMs: 120001 }), /INVALID_LIMITS/);
+});
 test('slow-provider timeout supports 60 and 120 seconds', () => {
   for (const timeoutMs of [60000, 120000]) assert.equal(R.config({ ...config, timeoutMs }).timeoutMs, timeoutMs);
 });
@@ -143,7 +148,7 @@ test('private build does not auto resume potentially billed requests or report u
 test('subtitle acquisition, rendering and synchronization retain upstream bytes', () => {
   const baseline = JSON.parse(readFileSync(new URL('../upstream-files.json', import.meta.url), 'utf8'));
   for (const p of ['lib/playback-api.js', 'lib/cue-renderer.js',
-    // ASS zero-duration compatibility is intentionally patched and covered by parser tests.
+    // ASS and VTT compatibility fixes are intentionally patched and covered by parser tests.
     // source-menu.js intentionally adds export access for captured native tracks.
     'lib/sub-sync.js', 'lib/episode.js', 'lib/sign-track.js',
     'lib/octopus/subtitles-octopus.js', 'lib/octopus/subtitles-octopus-worker.wasm']) {
@@ -152,9 +157,9 @@ test('subtitle acquisition, rendering and synchronization retain upstream bytes'
   }
 });
 
-test('ASS parser differs from upstream only by the zero-duration compatibility guard', () => {
-  const baseline = JSON.parse(readFileSync(new URL('../upstream-files.json', import.meta.url), 'utf8'));
-  const original = source('lib/subtitle-parser.js').replace(
-    /          \/\/ Zero-duration ASS effects never display; they must not invalidate the whole track\.\r?\n          if \(Number\.isFinite\(start\) && start === end\) continue;\r?\n/, '');
-  assert.equal(createHash('sha256').update(original).digest('hex'), baseline.files['lib/subtitle-parser.js']);
+test('the subtitle parser matches the reviewed compatibility patches', () => {
+  // The upstream digest stays in upstream-files.json. This fork additionally
+  // supports zero-duration ASS effects, shared ASS signs, and tolerant VTT.
+  assert.equal(createHash('sha256').update(source('lib/subtitle-parser.js')).digest('hex'),
+    '31e6a26eee7aca6029c273f3d005f9909069fc69a1a23aeadc1834eb971b2411');
 });

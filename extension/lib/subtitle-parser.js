@@ -51,7 +51,7 @@
 
   function parseOverrideTags(tagStr) {
     const s = {};
-    const posM   = tagStr.match(/\\pos\(([^,)]+),([^)]+)\)/);
+    const posM   = tagStr.match(/\\(?:pos|move)\(\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*[,)]/i);
     if (posM)  s.pos          = { x: parseFloat(posM[1]), y: parseFloat(posM[2]) };
     const anM    = tagStr.match(/\\an([1-9])/);
     if (anM)   s.alignment    = parseInt(anM[1]);
@@ -102,8 +102,8 @@
   }
 
   function parseASSTime(ts) {
-    const p = ts.trim().split(':');
-    return parseInt(p[0]) * 3600 + parseInt(p[1]) * 60 + parseFloat(p[2]);
+    if (typeof ts !== 'string' || !/^\d+:[0-5]?\d:[0-5]?\d(?:\.\d+)?$/.test(ts.trim())) return NaN;
+    return parseTimestamp(ts);
   }
 
   // Default cue shape used by VTT cues.  ASS cues build their own object with
@@ -186,12 +186,12 @@
           evStyle = f.indexOf('Style'); evText  = f.indexOf('Text');
         } else if (t.startsWith('Dialogue:')) {
           const f = t.slice(9).split(',');
-          if (f.length <= evText) continue;
+          if (evText < 0 || f.length <= evText) continue;
 
           const start     = parseASSTime(f[evStart]);
           const end       = parseASSTime(f[evEnd]);
-          // Zero-duration ASS effects never display; they must not invalidate the whole track.
-          if (Number.isFinite(start) && start === end) continue;
+          // A damaged event or zero-duration effect must not invalidate its neighbours.
+          if (!validSpan(start, end)) continue;
           const styleName = f[evStyle]?.trim() ?? 'Default';
           const rawText   = f.slice(evText).join(',');
 
@@ -213,6 +213,7 @@
           };
           cues.push({
             start, end, text: clean,
+            ...(ov.pos ? { assSignLine: t } : {}),
             pos:          ov.pos          ?? null,
             alignment:    ov.alignment    ?? base.alignment,
             fadeIn:       ov.fadeIn       ?? 0,
@@ -246,6 +247,7 @@
   }
 
   function parseTimestamp(ts) {
+    if (!/^(?:\d+:)?\d+:[0-5]?\d(?:\.\d+)?$/.test(ts.trim())) return NaN;
     const p = ts.trim().split(':');
     if (p.length === 3) return +p[0] * 3600 + +p[1] * 60 + +p[2];
     if (p.length === 2) return +p[0] * 60 + +p[1];
@@ -261,17 +263,20 @@
     return Number.isFinite(start) && Number.isFinite(end) && end > start;
   }
 
+  const vttEntities = { amp: '&', lt: '<', gt: '>', lrm: '\u200e', rlm: '\u200f', nbsp: '\u00a0' };
   function parseWebVTT(text) {
     const cues   = [];
-    const blocks = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n\n');
+    const blocks = text.replace(/\r\n?/g, '\n').split(/\n[ \t]*\n/);
     for (const block of blocks) {
       const lines = block.trim().split('\n');
-      const tsIdx = lines.findIndex(l => l.includes('-->'));
-      if (tsIdx === -1) continue;
+      if (/^(?:WEBVTT|NOTE)(?:[ \t]|$)|^(?:STYLE|REGION)[ \t]*$/.test(lines[0])) continue;
+      const tsIdx = lines[0].includes('-->') ? 0 : 1;
+      if (!lines[tsIdx]?.includes('-->')) continue;
       const [startRaw, endRaw] = lines[tsIdx].split('-->');
       const start   = parseTimestamp(startRaw);
       const end     = parseTimestamp(endRaw.trim().split(/\s+/)[0]);
-      const cueText = lines.slice(tsIdx + 1).map(l => l.replace(/<[^>]+>/g, '')).join('\n').trim();
+      const cueText = lines.slice(tsIdx + 1).map(line => line.replace(/<[^>]+>/g, '')
+        .replace(/&(amp|lt|gt|lrm|rlm|nbsp);/g, (_, name) => vttEntities[name])).join('\n').trim();
       if (cueText && validSpan(start, end)) cues.push({ start, end, text: cueText, ...defaultVttCue() });
     }
     return cues;
@@ -284,7 +289,7 @@
   // <tags> and {ASS override} blocks that fansub SRTs occasionally carry.
   function parseSRT(text) {
     const cues   = [];
-    const blocks = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split(/\n{2,}/);
+    const blocks = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split(/\n[ \t]*\n/);
     for (const block of blocks) {
       const lines = block.trim().split('\n');
       const tsIdx = lines.findIndex(l => l.includes('-->'));

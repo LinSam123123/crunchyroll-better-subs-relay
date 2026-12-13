@@ -235,11 +235,12 @@
     // selectors cross into the page.  mtSource '' = auto-pick the best track.
     { key: 'mtEnabled',            attr: 'data-cr-mt-enabled',     default: false,      type: 'bool'   },
     { key: 'mtAutoTranslate',      attr: 'data-cr-mt-auto',        default: false,      type: 'bool'   },
+    { key: 'mtAutoOtherChinese',   attr: 'data-cr-mt-auto-other-chinese', default: true, type: 'bool'   },
     { key: 'mtQuickDefault',       attr: 'data-cr-mt-quick',       default: false,      type: 'bool'   },
     { key: 'mtWorkEnabled',        attr: 'data-cr-mt-work-enabled', default: false,      type: 'bool'   },
     { key: 'mtEpisodeWork',        attr: 'data-cr-mt-episode-work', default: false,     type: 'bool'   },
     { key: 'mtProvider',           attr: 'data-cr-mt-provider',    default: 'relay',    type: 'string' },
-    { key: 'mtTarget',             attr: 'data-cr-mt-target',      default: 'zh-CN',    type: 'string' },
+    { key: 'mtTarget',             attr: 'data-cr-mt-target',      default: 'auto',     type: 'string' },
     { key: 'mtSource',             attr: 'data-cr-mt-source',      default: 'en-US',    type: 'string' },
     { key: 'mtConfigTag',          attr: 'data-cr-mt-config-tag',  default: '',         type: 'string' },
     { key: 'mtBatchSize',          attr: 'data-cr-mt-batch-size',  default: 30,         type: 'int'    },
@@ -307,8 +308,38 @@
   const ATTRS = SCHEMA.map(e => e.attr);
 
   const NS = (typeof self !== 'undefined' ? self : globalThis);
+  const interfaceTargets = { 'zh-Hans': 'zh-CN', 'zh-Hant': 'zh-TW', en: 'en-US', ja: 'ja-JP' };
+  const browserTargets = { de: 'de-DE', fr: 'fr-FR', it: 'it-IT', ja: 'ja-JP', ko: 'ko-KR', ru: 'ru-RU' };
+  // The historical ja-JP source is English text from the Japanese audio session.
+  function sourceLanguage(track) {
+    if (track === 'official-ja-JP') return 'ja-JP';
+    if (track === 'ja-JP' || track === 'en') return 'en-US';
+    return track;
+  }
+  function validSourceTrack(track) {
+    return typeof track === 'string' && (track === '' || track === 'official-ja-JP' ||
+      /^[a-z]{2,3}(?:-[A-Z][a-z]{3})?(?:-[A-Z]{2}|-\d{3})?$/.test(track));
+  }
+  function resolveTarget(preference, interfaceLanguage, languages = NS.navigator?.languages?.length
+    ? NS.navigator.languages : [NS.navigator?.language]) {
+    if (preference && preference !== 'auto') return preference;
+    if (Object.hasOwn(interfaceTargets, interfaceLanguage)) return interfaceTargets[interfaceLanguage];
+    for (const value of languages) {
+      if (typeof value !== 'string') continue;
+      const [language, ...variants] = value.toLowerCase().split('-');
+      if (language === 'zh') {
+        if (variants.includes('hans')) return 'zh-CN';
+        return variants.some(v => ['hant', 'tw', 'hk', 'mo'].includes(v)) ? 'zh-TW' : 'zh-CN';
+      }
+      if (language === 'en') return variants[0] === 'gb' ? 'en-GB' : 'en-US';
+      if (language === 'es') return !variants.length || variants[0] === 'es' ? 'es-ES' : 'es-419';
+      if (language === 'pt') return variants[0] === 'pt' ? 'pt-PT' : 'pt-BR';
+      if (Object.hasOwn(browserTargets, language)) return browserTargets[language];
+    }
+    return 'en-US';
+  }
   NS.CRSubFix = NS.CRSubFix || {};
-  NS.CRSubFix.settings = { SCHEMA, ATTRS, defaults, writeAttrs, readAll, read, write };
+  NS.CRSubFix.settings = { SCHEMA, ATTRS, defaults, writeAttrs, readAll, read, write, resolveTarget, sourceLanguage, validSourceTrack };
 })();
 
 ;
@@ -393,7 +424,7 @@
     if (!EFFORTS.includes(reasoningEffort)) fail('INVALID_REASONING_EFFORT');
     if (!['', 'fast', 'priority'].includes(serviceTier)) fail('INVALID_SERVICE_TIER');
     return { enabled: input.enabled === true, model, reasoningEffort, serviceTier,
-      timeoutMs: integer(input.timeoutMs, 6000, 2000, 20000) };
+      timeoutMs: integer(input.timeoutMs, 20000, 2000, 120000) };
   }
   function requestOptions(cfg) {
     const effort = cfg.reasoningEffort;
@@ -971,7 +1002,7 @@
   // Drain each in-flight group before reporting failure or lowering concurrency.
   async function runBatches(batches, { concurrency = 1, retries = 2, rateWait = 20000, pace = 0,
     stopped, send, accept, report = () => {}, sleep, priority: rank = () => 0, warmStart = false,
-    paused = () => false }) {
+    paused = () => false, canAccept = () => !stopped() }) {
     const pending = batches.map((indices, id) => ({ indices, id, attempt: 0 }));
     let limit = Math.min(2, Math.max(1, concurrency)), error = null;
     let cooldown = 0;
@@ -990,7 +1021,7 @@
           if (res.ok && (!Array.isArray(res.translations) || res.translations.length !== job.indices.length)) {
             res = { ok: false, error: 'ITEM_COUNT_MISMATCH' };
           }
-          if (res.ok && !stopped()) await accept(job.indices, res.translations);
+          if (res.ok && canAccept()) await accept(job.indices, res.translations);
         } catch (e) {
           res = { ok: false, error: /^[A-Z][A-Z0-9_]*$/.test(e?.message || '') ? e.message : 'CLIENT_ERROR' };
         }
@@ -1275,7 +1306,7 @@
     try {
       const u = new URL(url, 'https://www.crunchyroll.com');
       if (u.origin !== 'https://www.crunchyroll.com') return '';
-      const match = u.pathname.match(/^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?(watch|series)\/([A-Za-z0-9_-]{1,80})(?:\/|$)/i);
+      const match = u.pathname.match(/^\/(?:[a-z]{2}(?:-(?:[a-z]{2}|\d{3}))?\/)?(watch|series)\/([A-Za-z0-9_-]{1,80})(?:\/|$)/i);
       return match?.[1] === kind ? match[2] : '';
     } catch (_) { return ''; }
   }
@@ -1316,20 +1347,25 @@
   }
   // Only current-episode structured data or scoped heading/breadcrumb links,
   // never arbitrary recommendation links or a guessed split of document.title.
-  function detect(doc, url) {
+  const lastPage = new WeakMap();
+  function labelEpisode(label) {
+    const match = label.match(/\bS\s*(\d{1,2})\s*[-: ]*E\s*(\d{1,3})\b/i) ||
+      label.match(/第\s*(\d{1,2})\s*季\s*第\s*(\d{1,3})\s*[集话話]/);
+    return match ? { season: Number(match[1]), episode: Number(match[2]) } : null;
+  }
+  function pageEvidence(doc, url) {
     const guid = route(url, 'watch');
-    const found = [], named = [];
+    const episodes = [];
+    let otherEpisode = false;
     let visited = 0;
     function walk(node, depth = 0) {
       if (!node || typeof node !== 'object' || depth > 12 || ++visited > 1500) return;
       if (Array.isArray(node)) { node.forEach(n => walk(n, depth + 1)); return; }
       const episodeId = route(node.url || node['@id'] || node.mainEntityOfPage?.['@id'], 'watch');
       const series = node.partOfSeries || node.partOfSeason?.partOfSeries;
-      if (episodeId === guid && series && typeof series === 'object') {
-        const seriesId = route(series.url || series['@id'], 'series');
-        const title = String(series.name || '').trim().slice(0, 200);
-        if (title) named.push(title);
-        if (seriesId) found.push({ seriesId, title, evidence: 'structured' });
+      if (episodeId && (series || node.episodeNumber != null || node['@type'] === 'TVEpisode')) {
+        if (episodeId === guid) episodes.push(node);
+        else otherEpisode = true;
       }
       Object.values(node).forEach(n => walk(n, depth + 1));
     }
@@ -1337,7 +1373,31 @@
       if (script.textContent.length > 250000) continue;
       try { walk(JSON.parse(script.textContent)); } catch (_) { /* Invalid site metadata is optional. */ }
     }
-    if (!found.length) {
+    const labels = [doc.title || '', ...Array.from(doc.querySelectorAll('main h1'), h => h.textContent || '')];
+    const signature = JSON.stringify(labels);
+    const numbers = labels.map(labelEpisode).filter(Boolean);
+    const ids = numbers.map(n => n.season + ':' + n.episode);
+    const last = lastPage.get(doc);
+    const previousLabels = last && last.guid !== guid ? last.signature : last?.previousLabels;
+    const previousIds = last && last.guid !== guid ? last.ids : last?.previousIds;
+    lastPage.set(doc, { guid, signature, previousLabels, ids, previousIds });
+    const canonical = route(doc.querySelector?.('link[rel="canonical"]')?.href, 'watch');
+    const staleNumbers = ids.some(id => previousIds?.includes(id));
+    const stale = !episodes.length && (otherEpisode || (canonical && canonical !== guid) || previousLabels === signature || staleNumbers);
+    return { guid, episodes, numbers: staleNumbers ? [] : numbers, stale: !!stale };
+  }
+  function detect(doc, url, page = pageEvidence(doc, url)) {
+    const { guid, episodes, stale } = page;
+    const found = [], named = [];
+    for (const node of episodes) {
+      const series = node.partOfSeries || node.partOfSeason?.partOfSeries;
+      if (!series) continue;
+      const seriesId = route(series.url || series['@id'], 'series');
+      const title = String(series.name || '').trim().slice(0, 200);
+      if (title) named.push(title);
+      if (seriesId) found.push({ seriesId, title, evidence: 'structured' });
+    }
+    if (!found.length && !stale) {
       for (const a of doc.querySelectorAll('main h1 a[href], main a[href]:has(h1), [aria-label="Breadcrumb"] a[href], [aria-label="breadcrumb"] a[href], .erc-current-media-info .current-media-parent-ref a.show-title-link[href]')) {
         const seriesId = route(a.href, 'series');
         const title = a.textContent.trim().slice(0, 200);
@@ -1364,6 +1424,8 @@
     const old = db.profiles.find(v => v.key === p.key);
     if ((p.key && !old) || (old && old.revision !== p.revision)) fail('WORK_CHANGED');
     if (old && old.target !== target) fail('INVALID_WORK_PROFILE');
+    if (p.episodeOnly && (!snapshot || p.seriesUrl || (old && old.episodeGuid !== snapshot.hint.guid))) fail('INVALID_WORK_PROFILE');
+    if (old?.episodeGuid && (p.seriesUrl || (snapshot && old.episodeGuid !== snapshot.hint.guid))) fail('INVALID_WORK_PROFILE');
     if (!old && db.profiles.length >= 40) fail('WORK_PROFILE_LIMIT');
     const data = profile(p.profile);
     if (!data.context && !data.tone && !Object.keys(data.glossary).length && p.allowEmpty !== true) fail('EMPTY_WORK_PROFILE');
@@ -1374,6 +1436,7 @@
     };
     const changed = !old || translationData(old) !== translationData(data);
     const record = { ...data, key: old?.key || crypto.randomUUID(), revision: changed ? crypto.randomUUID() : old.revision,
+      ...(p.episodeOnly || old?.episodeGuid ? { episodeGuid: old?.episodeGuid || snapshot.hint.guid } : {}),
       target, updated: Date.now() };
     db.profiles = db.profiles.filter(v => v.key !== record.key).concat(record);
     if (snapshot) {
@@ -1457,7 +1520,7 @@
     return data;
   }
   self.CRSubFix = self.CRSubFix || {};
-  self.CRSubFix.workProfiles = { route, hint, samples, detect, profile, resolve, token, read, save, remove, generate, requestDraft, generateEpisode };
+  self.CRSubFix.workProfiles = { route, hint, samples, pageEvidence, detect, profile, resolve, token, read, save, remove, generate, requestDraft, generateEpisode };
 })();
 
 ;
@@ -1767,7 +1830,7 @@
 
   function parseOverrideTags(tagStr) {
     const s = {};
-    const posM   = tagStr.match(/\\pos\(([^,)]+),([^)]+)\)/);
+    const posM   = tagStr.match(/\\(?:pos|move)\(\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*[,)]/i);
     if (posM)  s.pos          = { x: parseFloat(posM[1]), y: parseFloat(posM[2]) };
     const anM    = tagStr.match(/\\an([1-9])/);
     if (anM)   s.alignment    = parseInt(anM[1]);
@@ -1818,8 +1881,8 @@
   }
 
   function parseASSTime(ts) {
-    const p = ts.trim().split(':');
-    return parseInt(p[0]) * 3600 + parseInt(p[1]) * 60 + parseFloat(p[2]);
+    if (typeof ts !== 'string' || !/^\d+:[0-5]?\d:[0-5]?\d(?:\.\d+)?$/.test(ts.trim())) return NaN;
+    return parseTimestamp(ts);
   }
 
   // Default cue shape used by VTT cues.  ASS cues build their own object with
@@ -1902,12 +1965,12 @@
           evStyle = f.indexOf('Style'); evText  = f.indexOf('Text');
         } else if (t.startsWith('Dialogue:')) {
           const f = t.slice(9).split(',');
-          if (f.length <= evText) continue;
+          if (evText < 0 || f.length <= evText) continue;
 
           const start     = parseASSTime(f[evStart]);
           const end       = parseASSTime(f[evEnd]);
-          // Zero-duration ASS effects never display; they must not invalidate the whole track.
-          if (Number.isFinite(start) && start === end) continue;
+          // A damaged event or zero-duration effect must not invalidate its neighbours.
+          if (!validSpan(start, end)) continue;
           const styleName = f[evStyle]?.trim() ?? 'Default';
           const rawText   = f.slice(evText).join(',');
 
@@ -1929,6 +1992,7 @@
           };
           cues.push({
             start, end, text: clean,
+            ...(ov.pos ? { assSignLine: t } : {}),
             pos:          ov.pos          ?? null,
             alignment:    ov.alignment    ?? base.alignment,
             fadeIn:       ov.fadeIn       ?? 0,
@@ -1962,6 +2026,7 @@
   }
 
   function parseTimestamp(ts) {
+    if (!/^(?:\d+:)?\d+:[0-5]?\d(?:\.\d+)?$/.test(ts.trim())) return NaN;
     const p = ts.trim().split(':');
     if (p.length === 3) return +p[0] * 3600 + +p[1] * 60 + +p[2];
     if (p.length === 2) return +p[0] * 60 + +p[1];
@@ -1977,17 +2042,20 @@
     return Number.isFinite(start) && Number.isFinite(end) && end > start;
   }
 
+  const vttEntities = { amp: '&', lt: '<', gt: '>', lrm: '\u200e', rlm: '\u200f', nbsp: '\u00a0' };
   function parseWebVTT(text) {
     const cues   = [];
-    const blocks = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n\n');
+    const blocks = text.replace(/\r\n?/g, '\n').split(/\n[ \t]*\n/);
     for (const block of blocks) {
       const lines = block.trim().split('\n');
-      const tsIdx = lines.findIndex(l => l.includes('-->'));
-      if (tsIdx === -1) continue;
+      if (/^(?:WEBVTT|NOTE)(?:[ \t]|$)|^(?:STYLE|REGION)[ \t]*$/.test(lines[0])) continue;
+      const tsIdx = lines[0].includes('-->') ? 0 : 1;
+      if (!lines[tsIdx]?.includes('-->')) continue;
       const [startRaw, endRaw] = lines[tsIdx].split('-->');
       const start   = parseTimestamp(startRaw);
       const end     = parseTimestamp(endRaw.trim().split(/\s+/)[0]);
-      const cueText = lines.slice(tsIdx + 1).map(l => l.replace(/<[^>]+>/g, '')).join('\n').trim();
+      const cueText = lines.slice(tsIdx + 1).map(line => line.replace(/<[^>]+>/g, '')
+        .replace(/&(amp|lt|gt|lrm|rlm|nbsp);/g, (_, name) => vttEntities[name])).join('\n').trim();
       if (cueText && validSpan(start, end)) cues.push({ start, end, text: cueText, ...defaultVttCue() });
     }
     return cues;
@@ -2000,7 +2068,7 @@
   // <tags> and {ASS override} blocks that fansub SRTs occasionally carry.
   function parseSRT(text) {
     const cues   = [];
-    const blocks = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split(/\n{2,}/);
+    const blocks = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split(/\n[ \t]*\n/);
     for (const block of blocks) {
       const lines = block.trim().split('\n');
       const tsIdx = lines.findIndex(l => l.includes('-->'));
@@ -2596,13 +2664,11 @@
   const number = v => /^\d{1,4}$/.test(String(v ?? '')) ? Number(v) : null;
   function detect(doc, url) {
     const W = self.CRSubFix.workProfiles;
-    const hint = W.detect(doc, url), records = [];
-    let visited = 0;
-    function walk(node, depth = 0) {
-      if (!node || typeof node !== 'object' || depth > 12 || ++visited > 1500) return;
-      if (Array.isArray(node)) { node.forEach(n => walk(n, depth + 1)); return; }
+    const page = W.pageEvidence(doc, url);
+    const hint = W.detect(doc, url, page), records = [];
+    for (const node of page.episodes) {
       const episode = number(node.episodeNumber);
-      if (episode > 0 && W.route(node.url || node['@id'] || node.mainEntityOfPage?.['@id'], 'watch') === hint.guid) {
+      if (episode > 0) {
         const series = node.partOfSeries || node.partOfSeason?.partOfSeries || {};
         const names = [series.alternateName].flat().filter(n => typeof n === 'string');
         records.push({ episode, season: number(node.partOfSeason?.seasonNumber),
@@ -2610,23 +2676,16 @@
             (/^[\x20-\x7e]+$/.test(series.name || '') ? text(series.name) : ''),
           aliases: names.slice(0, 6).map(n => text(n)).filter(Boolean) });
       }
-      Object.values(node).forEach(n => walk(n, depth + 1));
-    }
-    for (const script of [...doc.querySelectorAll('script[type="application/ld+json"]')].slice(0, 20)) {
-      if (script.textContent.length > 250000) continue;
-      try { walk(JSON.parse(script.textContent)); } catch (_) {}
     }
     const identities = new Set(records.map(r => `${r.season}:${r.episode}`));
     let data = identities.size === 1 ? records[0] : {};
-    if (!records.length && hint.guid) {
-      const values = [doc.title, ...doc.querySelectorAll('main h1')].map(v => typeof v === 'string' ? v : v?.textContent || '');
-      const labels = values.map(v => v.match(/\bS\s*(\d{1,2})\s*[-: ]*E\s*(\d{1,3})\b/i) ||
-        v.match(/第\s*(\d{1,2})\s*季\s*第\s*(\d{1,3})\s*[集话話]/)).filter(Boolean);
-      if (labels.length && new Set(labels.map(m => `${m[1]}:${m[2]}`)).size === 1)
-        data = { season: Number(labels[0][1]), episode: Number(labels[0][2]) };
+    if (!records.length && !page.stale && hint.guid) {
+      const [first] = page.numbers;
+      if (first && page.numbers.every(n => n.season === first.season && n.episode === first.episode)) data = first;
     }
     const pageLanguage = self.CRSubFix.searchNames?.locale(doc.documentElement?.lang, url) || text(doc.documentElement?.lang, 30);
-    return { ...hint, ...data, pageLanguage, episode: data.episode ?? null, season: data.season ?? null };
+    return { ...hint, ...data, ...(page.stale ? { metadataPending: true } : {}), pageLanguage,
+      episode: data.episode ?? null, season: data.season ?? null };
   }
   function validate(value, guid) {
     const base = self.CRSubFix.workProfiles.hint(value, guid);
@@ -2648,13 +2707,13 @@
   }
   const ready = value => !!value?.seriesId && value.season > 0 && value.episode > 0;
   async function wait(doc, getUrl, guid, { timeoutMs = 30000, intervalMs = 250,
-    now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) } = {}) {
+    now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), accept = ready } = {}) {
     const end = now() + timeoutMs;
     for (;;) {
       const url = getUrl();
       if (self.CRSubFix.workProfiles.route(url, 'watch') !== guid) return null;
       const metadata = detect(doc, url);
-      if (ready(metadata) || now() >= end) return metadata;
+      if (accept(metadata) || now() >= end) return metadata;
       await sleep(intervalMs);
     }
   }
@@ -3646,6 +3705,7 @@
 // background.js
 const { MSG } = self.CRSubFix.protocol;
 const SETTINGS = self.CRSubFix.settings;
+const effectiveTarget = state => SETTINGS.resolveTarget(state.mtTarget, state.uiLanguage);
 const RELAY = self.CRSubFix.relay;
 const LOCAL = self.CRSubFix.localTranslator.broker(chrome.runtime);
 const WORK = self.CRSubFix.workProfiles;
@@ -3744,7 +3804,8 @@ async function getConfig() {
   if (cfg.provider === 'local') authorized = true;
   else if (isConfigured(s)) authorized = await chrome.permissions.contains({ origins: [RELAY.originPattern(RELAY.host(cfg, s.mtApiKey))] });
   return { ok: true, config: cfg, cloudConfig: s.mtCloudConfig, hasKey: !!s.mtApiKey, authorized,
-    enabled: s.mtEnabled, autoTranslate: s.mtAutoTranslate === true, target: s.mtTarget, source: s.mtSource,
+    enabled: s.mtEnabled, autoTranslate: s.mtAutoTranslate === true, autoOtherChinese: s.mtAutoOtherChinese !== false,
+    target: effectiveTarget(s), targetPreference: s.mtTarget, source: s.mtSource,
     workEnabled: s.mtWorkEnabled, episodeWork: RELAY.workOptions(s.mtEpisodeWorkConfig || {}) };
 }
 async function listModels(payload) {
@@ -3821,8 +3882,8 @@ async function assistExternal(payload) {
 }
 async function saveConfig(payload) {
   const cfg = RELAY.config(payload?.config);
-  if (!RELAY.LANGUAGES[payload.target] ||
-    (payload.source !== '' && !RELAY.LANGUAGES[payload.source])) throw new Error('INVALID_LANGUAGE');
+  if ((payload.target !== 'auto' && !Object.hasOwn(RELAY.LANGUAGES, payload.target)) ||
+    !SETTINGS.validSourceTrack(payload.source)) throw new Error('INVALID_LANGUAGE');
   const s = await readState();
   const previousEpisodeWork = RELAY.workOptions(s.mtEpisodeWorkConfig || {});
   const episodeWork = cfg.provider === 'relay' && payload.episodeWork !== undefined
@@ -3851,6 +3912,7 @@ async function saveConfig(payload) {
     mtConcurrency: cfg.concurrency, mtTimeoutMs: cfg.timeoutMs,
     mtTranslationMode: cfg.translationMode,
     mtAutoTranslate: payload.autoTranslate === undefined ? s.mtAutoTranslate : payload.autoTranslate === true,
+    mtAutoOtherChinese: payload.autoOtherChinese === undefined ? s.mtAutoOtherChinese : payload.autoOtherChinese === true,
     mtWorkEnabled: payload.workEnabled === undefined ? s.mtWorkEnabled : payload.workEnabled === true,
     mtEpisodeWorkConfig: episodeWork,
     mtConfigTag: changed || !s.mtConfigTag ? crypto.randomUUID() : s.mtConfigTag,
@@ -3866,8 +3928,8 @@ async function setPublicSetting(payload) {
   if ((entry.type === 'bool' && typeof value !== 'boolean') ||
     (['int', 'float'].includes(entry.type) && (!Number.isFinite(value) || Math.abs(value) > 10000)) ||
     (entry.type === 'string' && (typeof value !== 'string' || value.length > 500))) throw new Error('INVALID_SETTING');
-  if (entry.key === 'mtTarget' && !RELAY.LANGUAGES[value]) throw new Error('INVALID_LANGUAGE');
-  if (entry.key === 'mtSource' && value !== '' && !RELAY.LANGUAGES[value]) throw new Error('INVALID_LANGUAGE');
+  if (entry.key === 'mtTarget' && value !== 'auto' && !Object.hasOwn(RELAY.LANGUAGES, value)) throw new Error('INVALID_LANGUAGE');
+  if (entry.key === 'mtSource' && !SETTINGS.validSourceTrack(value)) throw new Error('INVALID_LANGUAGE');
   if (entry.key === 'uiLanguage' && !['auto', 'zh-Hans', 'zh-Hant', 'en', 'ja'].includes(value)) throw new Error('INVALID_UI_LANGUAGE');
   await chrome.storage.local.set({ [entry.key]: value });
   return { ok: true };
@@ -3905,9 +3967,12 @@ async function workFor(s, payload, sender, check = true) {
   let record = null;
   if (s.mtWorkEnabled && s.mtProvider === 'relay') {
     const h = WORK.hint(payload?.workHint, episodeGuid(sender));
-    const target = payload?.target || s.mtTarget;
+    const target = payload?.target || effectiveTarget(s);
     record = WORK.resolve(s.mtWorkProfiles || { profiles: [], bindings: {} }, h, target);
     if (s.mtEpisodeWorkConfig?.enabled === true) {
+      if (record?.episodeGuid === h.guid && (!check || payload?.workToken === WORK.token(record))) {
+        return { record, token: WORK.token(record), episodeStatus: 'confirmed' };
+      }
       const context = await episodeWorkFor(s, payload, sender, h, target, record, check);
       if (check && (payload?.workToken || '') !== context.token) throw new Error('WORK_CHANGED');
       return context;
@@ -3931,7 +3996,9 @@ async function episodeWorkFor(s, payload, sender, hint, target, base, check) {
   // A translation that started on fallback must keep it for every batch and resume.
   if (payload.workToken === fallback.token) return fallback;
   const source = payload.source;
-  if (!RELAY.LANGUAGES[target] || !RELAY.LANGUAGES[source]) return fallback;
+  const sourceLanguage = SETTINGS.sourceLanguage(source);
+  if (!Object.hasOwn(RELAY.LANGUAGES, target) ||
+      (!Object.hasOwn(RELAY.LANGUAGES, sourceLanguage) && sourceLanguage !== 'zh-HK')) return fallback;
   const scope = JSON.stringify([hint.guid, target, source, s.mtConfigTag, baseToken]);
   const cache = (await chrome.storage.session.get(EPISODE_WORK_CACHE))[EPISODE_WORK_CACHE] || [];
   const saved = cache.find(row => row.scope === scope && row.expires > Date.now());
@@ -3947,13 +4014,14 @@ async function episodeWorkFor(s, payload, sender, hint, target, base, check) {
     request.tabId === tabId && request.guid === hint.guid)) {
     return fallback;
   }
+  const keepAlive = setInterval(() => chrome.runtime.getPlatformInfo().catch(() => {}), 20000);
   const promise = (async () => {
     const cfg = episodeModel(s, selectedConfig(s), true);
     const meta = sender.episodeMeta;
     const input = { task: 'anime-episode-context', title: base?.title || hint.title || String(meta?.title || '').slice(0, 200),
       season: Number.isInteger(meta?.season) ? meta.season : null,
       episode: Number.isInteger(meta?.episode) ? meta.episode : null,
-      source_language: source === 'ja-JP' ? 'en-US' : source, target_language: target, subtitle_samples: samples };
+      source_language: sourceLanguage, target_language: target, subtitle_samples: samples };
     let context = fallback;
     try {
       if (!await chrome.permissions.contains({ origins: [RELAY.originPattern(cfg.baseUrl)] }) ||
@@ -3974,8 +4042,19 @@ async function episodeWorkFor(s, payload, sender, hint, target, base, check) {
         const revision = crypto.randomUUID();
         context = { token: `episode:${revision}`, episodeStatus: 'ready', record: { ...data, key: hint.guid, revision,
           aliases: base?.aliases || '', glossary: base?.glossary || {}, episodeTerms: data.glossary } };
+      } else {
+        fallback.episodeReason = 'INVALID_WORK_PROFILE';
       }
-    } catch (_) { /* A failed optional analysis uses the episode fallback. */ }
+    } catch (error) {
+      const code = safeError(error);
+      if (error?.name === 'TimeoutError' || code === 'EPISODE_WORK_TIMEOUT') {
+        fallback.episodeReason = 'EPISODE_WORK_TIMEOUT';
+        fallback.timeoutSeconds = cfg.timeoutMs / 1000;
+      } else if (/^HTTP_\d{3}$/.test(code) || ['INVALID_WORK_PROFILE', 'INCOMPLETE_RESPONSE',
+        'SERVICE_TIER_UNSUPPORTED', 'REASONING_EFFORT_UNSUPPORTED', 'NETWORK_UNKNOWN', 'BUDGET_EXCEEDED'].includes(code)) {
+        fallback.episodeReason = code;
+      }
+    }
     if ((await readState()).mtConfigTag !== s.mtConfigTag) return fallback;
     try {
       const write = episodeWorkWrite.then(async () => {
@@ -3988,7 +4067,7 @@ async function episodeWorkFor(s, payload, sender, hint, target, base, check) {
       await write;
     } catch (_) { return fallback; }
     return context;
-  })().finally(() => episodeWorkRequests.delete(scope));
+  })().finally(() => { clearInterval(keepAlive); episodeWorkRequests.delete(scope); });
   episodeWorkRequests.set(scope, { promise, tabId, guid: hint.guid });
   return promise;
 }
@@ -4004,6 +4083,11 @@ async function workSnapshot(key, required = false) {
       chrome.tabs.sendMessage(value.tabId, { type: MSG.WORK_PAGE_CHECK }, { frameId: 0 }), 3000, 'WORK_CONTEXT_EXPIRED');
   } catch (_) {}
   if (current?.guid !== value.hint.guid) throw new Error('WORK_CONTEXT_EXPIRED');
+  const meta = current.metadata;
+  if (!value.hint.title && meta?.guid === current.guid && !meta.metadataPending && meta.title &&
+      (!value.hint.seriesId || value.hint.seriesId === meta.seriesId)) {
+    return { ...value, hint: WORK.hint(meta, current.guid) };
+  }
   return value;
 }
 async function openWork(payload, sender) {
@@ -4014,7 +4098,7 @@ async function openWork(payload, sender) {
   const value = { tabId: sender.tab.id, hint: WORK.hint(payload.workHint, guid),
     samples: WORK.samples(payload.samples), corpus: LOOKUP.corpus(payload.corpus || payload.samples),
     subtitleState: payload.loading === true ? 'loading' : (payload.corpus?.length || payload.samples?.length) ? 'ready' : 'unavailable',
-    target: state.mtTarget, expires: Date.now() + 60 * 60 * 1000 };
+    target: effectiveTarget(state), expires: Date.now() + 60 * 60 * 1000 };
   const all = await chrome.storage.session.get(null);
   const old = Object.entries(all).filter(([k]) => k.startsWith('mtWorkSnapshot:')).sort((a, b) => a[1].expires - b[1].expires);
   while (old.length && (old[0][1].expires <= Date.now() || old.length >= 10)) {
@@ -4050,14 +4134,33 @@ async function getWorks(payload) {
   const s = await readState();
   const db = await WORK.read(chrome.storage.local);
   return { ok: true, snapshot, profiles: db.profiles, enabled: s.mtWorkEnabled,
+    episodeEditor: !!snapshot && s.mtWorkEnabled && s.mtProvider === 'relay' && s.mtEpisodeWorkConfig?.enabled === true,
     selected: snapshot ? WORK.resolve(db, snapshot.hint, snapshot.target)?.key || '' : '',
-    model: s.mtEpisodeWorkConfig?.model || s.relayConfig?.model || '', target: snapshot?.target || s.mtTarget,
+    model: s.mtEpisodeWorkConfig?.model || s.relayConfig?.model || '', target: snapshot?.target || effectiveTarget(s),
     canGenerate: !!snapshot && isConfigured(s) && s.mtProvider === 'relay',
     globalGlossary: s.relayConfig?.provider === 'relay' ? s.relayConfig.glossary || {} : {} };
 }
 async function getReview(payload) {
   const snapshot = await workSnapshot(payload?.snapshot, true);
-  return { ok: true, runs: await REVIEW.list(chrome.storage.local, snapshot.hint.guid) };
+  const runs = await REVIEW.list(chrome.storage.local, snapshot.hint.guid);
+  const state = await readState();
+  let analysis = null;
+  if (state.mtWorkEnabled && state.mtEpisodeWorkConfig?.enabled && state.mtProvider === 'relay') {
+    const sourceKey = 'mtEpisodeWorkSource:' + snapshot.tabId;
+    const session = await chrome.storage.session.get([sourceKey, EPISODE_WORK_CACHE]);
+    const rows = session[EPISODE_WORK_CACHE] || [];
+    const active = session[sourceKey];
+    const source = active?.guid === snapshot.hint.guid && active.target === snapshot.target &&
+      active.preference === state.mtSource && active.tag === state.mtConfigTag ? active.source : state.mtSource;
+    const base = WORK.resolve(state.mtWorkProfiles || { profiles: [], bindings: {} }, snapshot.hint, snapshot.target);
+    const scope = JSON.stringify([snapshot.hint.guid, snapshot.target, source, state.mtConfigTag, WORK.token(base)]);
+    const row = rows.find(row => row.scope === scope && row.expires > Date.now() && row.context?.episodeStatus === 'ready');
+    if (row) {
+      const { context, tone, episodeTerms } = row.context.record;
+      analysis = { context, tone, episodeTerms };
+    }
+  }
+  return { ok: true, runs, analysis };
 }
 async function saveReview(payload) {
   if (reviewWriting || [...activeTabs.values()].some(v => v.size)) throw new Error('BUSY');
@@ -4099,7 +4202,7 @@ async function recordRequest(payload, cfg, record, enabled, sender, streaming) {
     input.timing = timing && Number.isFinite(timing.start) && Number.isFinite(timing.end) &&
       timing.start >= 0 && timing.end > timing.start && timing.end < 86400
       ? { start: timing.start, end: timing.end } : null;
-    input.sourceLanguage = payload.source === 'ja-JP' ? 'en-US' : payload.source;
+    input.sourceLanguage = SETTINGS.sourceLanguage(payload.source);
   }
   const write = progressWrite.then(async () => {
     try {
@@ -4233,12 +4336,15 @@ async function handleTranslate(payload, sender, test = false, stream = null) {
         cfg.glossary = { ...cfg.glossary, ...record.glossary };
       }
     }
-    const texts = test ? ['Hello. Thank you for waiting.'] : payload?.texts;
-    const target = test ? s.mtTarget : payload?.target;
-    const sourceTrack = test ? 'en-US' : payload?.source;
-    if (typeof sourceTrack !== 'string' || sourceTrack.length > 30 || !/^[a-zA-Z-]*$/.test(sourceTrack)) throw new Error('INVALID_LANGUAGE');
+    const target = test ? effectiveTarget(s) : payload?.target;
+    const sourceTrack = test ? (cfg.provider === 'local' && s.mtSource || 'en-US') : payload?.source;
+    if (!SETTINGS.validSourceTrack(sourceTrack)) throw new Error('INVALID_LANGUAGE');
     // The private ja-JP source slot contains English picked from the Japanese-audio session.
-    const source = sourceTrack === 'ja-JP' ? 'en-US' : sourceTrack;
+    const source = SETTINGS.sourceLanguage(sourceTrack);
+    const sample = { en: 'Hello. Thank you for waiting.', ja: 'お待たせしました。', es: 'Gracias por esperar.',
+      zh: '你好。', fr: 'Bonjour.', de: 'Guten Tag.', it: 'Buongiorno.', ko: '안녕하세요.',
+      pt: 'Olá.', ru: 'Здравствуйте.' };
+    const texts = test ? [sample[source.split('-')[0]] || '1 + 1 = 2'] : payload?.texts;
     const streaming = !!stream || (test && cfg.translationMode === 'episode-stream');
     let items;
     if (streaming) {
@@ -4247,14 +4353,14 @@ async function handleTranslate(payload, sender, test = false, stream = null) {
       self.CRSubFix.relayStream.validate(items);
       if (!test) {
         const p = payload.cache;
-        const guid = new URL(sender.url).pathname.match(/\/watch\/([^/]+)/)?.[1];
+        const guid = episodeGuid(sender);
         if (!p || p.guid !== guid || p.configTag !== s.mtConfigTag || items.some(i => +i.id >= p.total)) {
           throw new Error('INVALID_CACHE_REQUEST');
         }
         await self.CRSubFix.progressCache.handle(chrome.storage.local, 'get', p);
       }
     } else RELAY.validateTexts(texts, cfg);
-    if (!RELAY.LANGUAGES[target]) throw new Error('INVALID_TARGET');
+    if (!Object.hasOwn(RELAY.LANGUAGES, target)) throw new Error('INVALID_TARGET');
     if (cfg.provider !== 'local' && !await chrome.permissions.contains({ origins: [RELAY.originPattern(RELAY.host(cfg, s.mtApiKey))] })) {
       throw new Error('HOST_PERMISSION_REQUIRED');
     }
@@ -4360,13 +4466,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (isContent && msg.type === MSG.WORK_UPDATE) return updateWorkSnapshot(msg.payload, sender);
     if (isContent && msg.type === MSG.WORK_CONTEXT) {
       if (!episodeGuid(sender) || msg.payload?.guid !== episodeGuid(sender)) throw new Error('SENDER_NOT_ALLOWED');
-      const { token, record, episodeStatus } = await workFor(await readState(), msg.payload, sender, false);
-      return { ok: true, token, title: record?.title || '', episodeStatus };
+      const state = await readState();
+      const { guid, source, target, configTag } = msg.payload;
+      if (state.mtEpisodeWorkConfig?.enabled && configTag === state.mtConfigTag && typeof source === 'string' &&
+          (Object.hasOwn(RELAY.LANGUAGES, source) || ['official-ja-JP', 'en', 'zh-HK'].includes(source)) &&
+          Object.hasOwn(RELAY.LANGUAGES, target)) {
+        await chrome.storage.session.set({ ['mtEpisodeWorkSource:' + sender.tab.id]:
+          { guid, source, target, preference: state.mtSource, tag: configTag } });
+      }
+      const { token, record, episodeStatus, episodeReason, timeoutSeconds } = await workFor(state, msg.payload, sender, false);
+      return { ok: true, token, title: record?.title || '', episodeStatus, episodeReason, timeoutSeconds };
     }
     if (msg.type === MSG.MT_PROGRESS && isContent) {
       const p = msg.payload;
       if (!['get', 'save', 'clear'].includes(p?.action)) throw new Error('INVALID_CACHE_REQUEST');
-      const guid = new URL(sender.url).pathname.match(/^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?watch\/([^/]+)/i)?.[1];
+      const guid = episodeGuid(sender);
       if (!guid || guid !== p?.guid) throw new Error('SENDER_NOT_ALLOWED');
       const run = progressWrite.then(async () => {
         const state = await readState();
@@ -4383,8 +4497,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       await chrome.action.setBadgeText({ text: msg.active ? 'ON' : '', tabId: sender.tab.id });
       return { ok: true };
     }
-    if (msg.type === MSG.MT_TRANSLATE && isContent &&
-        /^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?watch\/[^/]+(?:\/|$)/i.test(new URL(sender.url).pathname)) {
+    if (msg.type === MSG.MT_TRANSLATE && isContent && episodeGuid(sender)) {
       return handleTranslate(msg.payload, sender);
     }
     if (!isTrusted) throw new Error('SENDER_NOT_ALLOWED');
@@ -4404,7 +4517,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           if (!snapshot && !msg.payload?.key) throw new Error('WORK_CONTEXT_EXPIRED');
           const s = await readState();
           const old = (await WORK.read(chrome.storage.local)).profiles.find(p => p.key === msg.payload?.key);
-          await WORK.save(chrome.storage.local, msg.payload, snapshot, snapshot?.target || old?.target || s.mtTarget);
+          await WORK.save(chrome.storage.local, msg.payload, snapshot, snapshot?.target || old?.target || effectiveTarget(s));
         }
         return getWorks({ snapshot: msg.payload?.snapshot });
       });
@@ -4442,6 +4555,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   return true;
 });
 chrome.tabs.onRemoved.addListener(tabId => {
+  chrome.storage.session.remove('mtEpisodeWorkSource:' + tabId).catch(() => {});
   ready.then(() => chrome.storage.session.remove(`relayBudget:${tabId}`)).catch(() => {});
 });
 chrome.commands.onCommand.addListener(async command => {

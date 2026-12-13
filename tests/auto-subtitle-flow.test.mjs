@@ -3,6 +3,62 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { background, context, load, source } from './helpers.mjs';
 
+test('learning and translation distinguish Japanese text, English from Japanese audio, and subtitle-only tracks', () => {
+  const ctx = context({ getMtSourcePref: () => '', LOCALE_LABELS: {} });
+  load(ctx, 'lib/settings-schema.js'); load(ctx, 'lib/subtitle-catalog.js');
+  ctx.SETTINGS = ctx.CRSubFix.settings;
+  const catalog = ctx.CRSubFix.createCatalog();
+  catalog.setCurrentAudio('ja-JP');
+  catalog.setVersions([{ locale: 'ja-JP', guid: 'A' }]);
+  const ep = { catalog, jpCaptionUrl: 'english' };
+  ctx.currentEp = () => ep;
+  const src = source('interceptor.js');
+  const snippet = (start, end) => src.slice(src.indexOf(start), src.indexOf(end, src.indexOf(start)));
+  vm.runInContext(snippet('  function subtitleTracks(', '  // Resolve a CR locale') +
+    snippet('  function localeHasSub(', '  function learningInfo()') +
+    snippet('  function validSourceOptions(', '  function openTranslatePanel()'), ctx);
+  ctx.localeHasContent = track => ctx.localeHasSub(ep, track);
+  assert.equal(ctx.learningLanguages(ep).has('ja-JP'), false);
+  assert.equal(ctx.learningLanguages(ep).get('en-US'), 'ja-JP');
+  catalog.recordSession('ja-JP', { 'ja-JP': 'japanese', 'es-419': 'spanish' });
+  assert.equal(ctx.learningLanguages(ep).get('ja-JP'), 'official-ja-JP');
+  assert.deepEqual(Array.from(ctx.validSourceOptions(ep, 'en-US'), row => row[0]), ['', 'official-ja-JP', 'es-419']);
+  assert.equal(ctx.pickMtSourceLocale(ep, 'en-US'), 'official-ja-JP');
+  assert.ok(!Array.from(ctx.validSourceOptions(ep, 'ja-JP'), row => row[0]).includes('official-ja-JP'));
+});
+
+test('a wrong-title replacement installs dialogue and signs from the same accepted file', async () => {
+  const signs = [], cues = [];
+  const ep = { getCachedRawText: () => 'wrong signs', setOriginalCues: value => cues.push(value[0].text),
+    catalog: { setValidation() {}, replaceUrl() {} } };
+  const ctx = context({ currentEp: () => ep, parseSubtitles: () => [{ text: 'wrong', end: 1 }],
+    validateSubDuration: () => 'short', videoEl: { duration: 900 }, log: { info() {}, warn() {} },
+    catalogLocale: l => l, setSignSource: raw => signs.push(raw),
+    tryAlternateSession: async () => ({ cues: [{ text: 'right' }], url: 'right.ass', rawText: 'right signs' }) });
+  const src = source('interceptor.js');
+  vm.runInContext(src.slice(src.indexOf('  async function loadSubtitleCues('), src.indexOf('  async function handleButtonClick(')), ctx);
+  assert.equal((await ctx.loadSubtitleCues('wrong.ass', 'en-US', ep)).finalUrl, 'right.ass');
+  assert.deepEqual(cues, ['right']); assert.deepEqual(signs, ['right signs']);
+});
+
+test('late secondary subtitle rejection cannot clear a newer selection', async () => {
+  let want = 'en-US', rejectOld;
+  const ep = { guid: 'fixture', secondaryCues: [], activeSource: () => 'fr-FR',
+    setSecondaryCues(cues) { this.secondaryCues = cues; } };
+  const ctx = context({ resolveEffectiveSecondary: () => want, currentEp: () => ep,
+    isCustomId: () => false, _secondaryRawAss: null, _secondaryHasSigns: false,
+    buildSignsAss: raw => raw, pushSignLayer() {}, renderer: { invalidate() {} }, onTimeUpdate() {},
+    fetchCuesForLocale: async (_ep, track) => track === 'en-US' ? new Promise((_, reject) => { rejectOld = reject; })
+      : { cues: [{ text: 'new subtitle' }], rawText: 'new signs' } });
+  const src = source('interceptor.js');
+  vm.runInContext(src.slice(src.indexOf('  let _secState ='), src.indexOf('  function selectSecondary(')), ctx);
+  ctx.maybeLoadSecondary(ep); want = 'de-DE'; ctx.maybeLoadSecondary(ep);
+  await new Promise(resolve => setImmediate(resolve));
+  rejectOld(new Error('old track unavailable')); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(ep.secondaryCues[0]?.text, 'new subtitle');
+  assert.equal(ctx._secondaryRawAss, 'new signs');
+});
+
 test('settings schema defaults enable zero-click dual-layer external subtitles and clean styling', () => {
   const ctx = context();
   load(ctx, 'lib/settings-schema.js');
@@ -121,7 +177,7 @@ test('dual secondary auto-picks English for monolingual subs and suppresses redu
 
 test('auto-translate waits for external restore, skips when external/follow/official target exists, and starts + cancels cleanly', async () => {
   let ep, extState, translatedCount = 0, cancelled = 0, selectedLocale = null;
-  let enabled = true, mtEnabled = true, mtConfigured = true, mtAuto = true, mtTarget = 'zh-CN';
+  let enabled = true, mtEnabled = true, mtConfigured = true, mtAuto = true, mtTarget = 'zh-CN', otherChinese = true;
   const ctx = context({
     setTimeout: (fn, _ms) => { fn(); return 1; },
     clearTimeout() {},
@@ -132,12 +188,15 @@ test('auto-translate waits for external restore, skips when external/follow/offi
     isMtEnabled: () => mtEnabled,
     isMtConfigured: () => mtConfigured,
     isMtAutoTranslate: () => mtAuto,
+    getMtProvider: () => 'relay',
+    SETTINGS: { read: () => false }, html: {},
     getMtTarget: () => mtTarget,
     _translating: false,
     overlayActive: false,
     externalRestores: new WeakMap(),
     restoreExternal: async () => {},
-    localeHasContent: loc => ep._contents[loc] ?? false,
+    acceptsOtherChinese: () => otherChinese,
+    localeHasContent: loc => Object.hasOwn(ep._contents, loc) ? ep._contents[loc] : false,
     pickMtSourceLocale: (_ep, target) => target === 'en-US' ? 'ja-JP' : (ep._contents['en-US'] !== false ? 'en-US' : null),
     selectSource: loc => { selectedLocale = loc; },
     translateToTarget: async () => { translatedCount++; },
@@ -153,6 +212,7 @@ test('auto-translate waits for external restore, skips when external/follow/offi
   function makeEp(contents = { 'en-US': true }) {
     return {
       guid: 'EP1', disposed: false, _contents: contents,
+      _autoSubtitlePlayback: { guid: 'EP1', jpGuid: null },
       listCustomSources: () => ep._customs || [],
       activeSource: () => null,
     };
@@ -184,14 +244,107 @@ test('auto-translate waits for external restore, skips when external/follow/offi
   assert.equal(selectedLocale, 'zh-CN');
   assert.equal(translatedCount, 0);
 
-  // 5. Settled with no external record and no official target track → starts MT once.
+  // The active dub can have English while the original-audio tracks are still loading.
+  ep = makeEp();
+  ep._autoSubtitlePlayback = { guid: 'EP1', jpGuid: 'JP1' };
+  ctx.externalRestores.set(ep, { settled: true, result: { ok: true } });
+  selectedLocale = null;
+  ctx.maybeStartAutoTranslate(ep);
+  assert.equal(translatedCount, 0);
+  assert.equal(selectedLocale, null);
+  ep._autoSubtitleJpGuid = 'JP1';
+  ep._contents['zh-TW'] = true;
+  ctx.maybeStartAutoTranslate(ep);
+  assert.equal(selectedLocale, 'zh-TW');
+  assert.equal(translatedCount, 0);
+
+  // Declining the alternate script preserves the exact target preference.
+  otherChinese = false;
+  ep = makeEp({ 'en-US': true, 'zh-TW': true });
+  ctx.externalRestores.set(ep, { settled: true, result: { ok: true } });
+  ep._autoSubtitlePlayback = null;
+  ctx.maybeStartAutoTranslate(ep);
+  assert.equal(translatedCount, 0);
+  ep._autoSubtitlePlayback = { guid: 'EP1', jpGuid: null };
+  ctx.maybeStartAutoTranslate(ep);
+  assert.equal(translatedCount, 1);
+
+  // Settled with no external record and no official target track → starts MT once.
   ep = makeEp({ 'en-US': true, 'zh-CN': false });
   ctx.externalRestores.set(ep, { settled: true, result: { ok: true, record: null, hasFollowRule: false } });
   ctx.maybeStartAutoTranslate(ep);
-  assert.equal(translatedCount, 1);
+  assert.equal(translatedCount, 2);
   // Repeating on same ep does not double-trigger.
   ctx.maybeStartAutoTranslate(ep);
-  assert.equal(translatedCount, 1);
+  assert.equal(translatedCount, 2);
+});
+
+test('episode analysis follows autoplay without translating an official track or submitting late samples', async () => {
+  const calls = [], downloads = new Map(), restores = new WeakMap();
+  let ep, autoTranslate = false, analysisEnabled = true;
+  const c = context({
+    currentEp: () => ep, isEnabled: () => true, isMtEnabled: () => true, isMtConfigured: () => true,
+    isMtAutoTranslate: () => autoTranslate, getMtProvider: () => 'relay', getMtTarget: () => 'ja-JP',
+    SETTINGS: { read: (_, key) => key === 'mtConfigTag' ? 'fixture' : analysisEnabled }, html: {},
+    _translating: false, overlayActive: false, externalRestores: restores, externalChoiceRevision: 0,
+    BTN_ID: 'btn', document: { getElementById: () => ({}) }, pickMtSourceLocale: () => null,
+    localeHasContent: loc => loc === 'official-ja-JP', selectSource: () => {},
+    fetchCuesForLocale: (ep, loc) => new Promise(resolve => {
+      assert.equal(loc, 'official-ja-JP'); assert.ok(!downloads.has(ep.guid)); downloads.set(ep.guid, resolve);
+    }),
+    rpc: (method, p) => calls.push([method, p.guid, p.source, ...p.episodeSamples]),
+  });
+  load(c, 'lib/mt-utils.js'); c.NS = c.CRSubFix;
+  const code = source('interceptor.js');
+  vm.runInContext(code.slice(code.indexOf('  let _autoTranslateTimer'), code.indexOf('  // ── Pre-fetch JP data')), c);
+  function navigate(guid, restore = {}) {
+    if (ep) ep.disposed = true;
+    ep = { guid, activeSource: () => null };
+    restores.set(ep, { settled: true, result: { ok: true, ...restore } });
+    c.maybeStartAutoTranslate(ep);
+  }
+  navigate('FIRST');
+  autoTranslate = true;
+  navigate('NEXT');
+  c.maybeStartAutoTranslate(ep);
+  downloads.get('NEXT')({ cues: [{ text: 'Current sample' }] });
+  downloads.get('FIRST')({ cues: [{ text: 'Old sample' }] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, [['work-context', 'NEXT', 'official-ja-JP', 'Current sample']]);
+  navigate('FOLLOW', { hasFollowRule: true });
+  analysisEnabled = false;
+  navigate('OFF');
+  assert.equal(downloads.size, 2);
+});
+
+test('a temporary background failure retries once with current episode checks and deduplicates a successful submission', async () => {
+  let current = { guid: 'A' }, calls = 0, retry, healthy = false;
+  const restores = new WeakMap(), c = context({
+    currentEp: () => current, isEnabled: () => true, isMtEnabled: () => true, isMtConfigured: () => true,
+    isMtAutoTranslate: () => false, getMtProvider: () => 'relay', getMtTarget: () => 'en-US',
+    SETTINGS: { read: (_, k) => k === 'mtConfigTag' ? 'config' : true }, html: {},
+    _translating: false, externalRestores: restores, externalChoiceRevision: 0,
+    BTN_ID: 'button', document: { getElementById: () => ({}) }, localeHasContent: () => true,
+    pickMtSourceLocale: () => 'en-US', fetchCuesForLocale: async () => ({ cues: [{ text: 'Fixture' }] }),
+    rpc: async () => { calls++; return healthy ? { ok: true, episodeStatus: 'ready' } :
+      { ok: false, error: 'BACKGROUND_UNAVAILABLE' }; },
+    setTimeout: (fn, ms) => { if (ms === 1500) retry = fn; return 1; }, clearTimeout() {},
+  });
+  load(c, 'lib/mt-utils.js'); c.NS = c.CRSubFix;
+  const code = source('interceptor.js');
+  vm.runInContext(code.slice(code.indexOf('  let _autoTranslateTimer'), code.indexOf('  // ── Pre-fetch JP data')), c);
+  restores.set(current, { settled: true, result: { ok: true } });
+  c.maybeStartAutoTranslate(current);
+  await new Promise(resolve => setImmediate(resolve));
+  healthy = true; retry(); c.maybeStartAutoTranslate(current);
+  await new Promise(resolve => setImmediate(resolve));
+  c.maybeStartAutoTranslate(current);
+  assert.equal(calls, 2);
+  healthy = false; current = { guid: 'B' };
+  restores.set(current, { settled: true, result: { ok: true } });
+  c.maybeStartAutoTranslate(current); await new Promise(resolve => setImmediate(resolve));
+  current = { guid: 'C' }; retry(); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 3, 'a retry scheduled for B must stop after navigation');
 });
 
 test('externalSubs.restore reports hasFollowRule accurately when a collection follow rule exists', async () => {
@@ -240,6 +393,22 @@ test('installExternal cancels any in-flight machine translation when activating 
   assert.equal(c.overlayActive, true);
 });
 
+test('stitched playback uses the main segment clock unless the player falls back to the feature alone', () => {
+  const ctx = context({});
+  const src = source('interceptor.js');
+  vm.runInContext(src.slice(src.indexOf('  function mainWindow('), src.indexOf('  const featureStart =')), ctx);
+  const { mainWindow, mainStart } = ctx;
+  const main = { type: 'main', start: 12.375, end: 1452.375, timeline: true };
+  const window = mainWindow({ stitchedElements: [{ type: 'promo', start: 0, end: main.start }, main] });
+  assert.equal(mainStart(window, main.end), main.start);
+  assert.equal(mainStart(window, 1440.02), 0);
+  assert.equal(mainStart(mainWindow({}), 1440), 0);
+  for (const parts of [[main, main], [{ ...main, start: -1 }], [{ ...main, end: NaN }],
+    [{ ...main, timeline: false }], [{ ...main, type: 'promo' }]]) {
+    assert.equal(mainWindow({ stitchedElements: parts }), null);
+  }
+});
+
 test('playback URL matcher covers v3/v4+ and cr-play-service, and cleanStreamUrl switches burned streams to hardSubs.none', async () => {
   const text = source('interceptor.js');
   const reStart = text.indexOf('  // Match /playback/v3');
@@ -283,6 +452,11 @@ test('playback URL matcher covers v3/v4+ and cr-play-service, and cleanStreamUrl
     },
     captions: { 'zh-TW': 'https://cdn.example/zh.vtt' },
     subtitles: { 'en-US': 'https://cdn.example/en.ass' },
+    stitchedElements: [
+      { type: 'promo', textTracks: [{ language: 'en-US' }] },
+      { type: 'main', start: 10, audioTracks: [{ language: 'ja-JP' }],
+        textTracks: [{ format: 'burned_in' }, { format: 'external' }] },
+    ],
   };
   const fakeResp = {
     status: 200,
@@ -296,13 +470,16 @@ test('playback URL matcher covers v3/v4+ and cr-play-service, and cleanStreamUrl
   assert.deepEqual(stripped.hardSubs, {});
   assert.deepEqual(stripped.captions, {});
   assert.deepEqual(stripped.subtitles, {});
+  assert.deepEqual(stripped.stitchedElements[0], burnedPayload.stitchedElements[0]);
+  assert.deepEqual(stripped.stitchedElements[1], { ...burnedPayload.stitchedElements[1], textTracks: [] });
 });
 
-test('resolveOfficialTargetLocale aligns official tracks for non-Japanese targets without hijacking Japanese target', () => {
+test('official track resolution prefers the exact region and distinguishes Japanese from English', () => {
   const ep = { guid: 'EP1', disposed: false, _contents: { 'ja-JP': true, 'es-419': true, 'zh-CN': false } };
   const ctx = context({
     setTimeout: (fn, _ms) => { fn(); return 1; },
     clearTimeout() {},
+    acceptsOtherChinese: () => true,
     localeHasContent: loc => ep._contents[loc] ?? false,
   });
   const text = source('interceptor.js');
@@ -314,6 +491,11 @@ test('resolveOfficialTargetLocale aligns official tracks for non-Japanese target
   assert.equal(ctx.resolveOfficialTargetLocale(ep, 'en-US'), 'ja-JP');
   assert.equal(ctx.resolveOfficialTargetLocale(ep, 'zh-CN'), null);
   assert.equal(ctx.resolveOfficialTargetLocale(ep, 'ja-JP'), null);
+  ep._contents['official-ja-JP'] = true;
+  assert.equal(ctx.resolveOfficialTargetLocale(ep, 'ja-JP'), 'official-ja-JP');
+  assert.equal(ctx.resolveOfficialTargetLocale(ep, 'es-ES'), 'es-419');
+  ep._contents['es-ES'] = true;
+  assert.equal(ctx.resolveOfficialTargetLocale(ep, 'es-ES'), 'es-ES');
 });
 
 test('runTranslation auto-selects target track when tryAutoActivate sets ja-JP mid-flight unless user manually switched', async () => {

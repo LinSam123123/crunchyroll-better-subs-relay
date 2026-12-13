@@ -22,12 +22,21 @@ try {
   });
   const worker = browser.serviceWorkers()[0] || await browser.waitForEvent('serviceworker');
   const id = new URL(worker.url()).host;
-  await worker.evaluate(() => chrome.storage.local.set({ mtTarget: 'zh-CN', mtSource: 'en-US' }));
+  await worker.evaluate(() => chrome.storage.local.set({ mtSource: 'en-US' }));
   browser.on('request', request => {
     if (/^https?:/.test(request.url())) requests.push(request.url());
   });
   const page = await browser.newPage();
   page.on('pageerror', error => errors.push(error.message));
+  await page.goto('chrome-extension://' + id + '/translation.html');
+  await page.waitForFunction(() => !document.getElementById('fields').disabled);
+  assert.equal(await page.locator('#target').inputValue(), 'auto');
+  assert.match(await page.locator('#target option[value="auto"]').textContent(), /日本語/);
+  await worker.evaluate(() => chrome.storage.local.set({ uiLanguage: 'zh-Hant' }));
+  await page.waitForFunction(() => document.querySelector('#target option[value="auto"]').textContent.includes('繁體中文'));
+  assert.equal(await page.locator('#target').inputValue(), 'auto');
+  checks.push('Subtitle target follows Japanese browser and an explicit Traditional Chinese interface');
+  await worker.evaluate(() => chrome.storage.local.set({ uiLanguage: 'auto', mtTarget: 'zh-CN' }));
   for (const file of (process.env.I18N_PAGES || 'translation.html,subtitles.html,work.html,popup.html,help.html').split(',')) {
     await page.goto(`chrome-extension://${id}/${file}`);
     await page.evaluate(() => CRSubFix.i18n.ready);

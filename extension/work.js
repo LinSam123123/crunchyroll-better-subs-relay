@@ -6,6 +6,7 @@ const { bind } = self.CRSubFix.workI18n;
 const el = id => document.getElementById(id);
 const snapshotKey = new URL(location.href).searchParams.get('snapshot') || '';
 let state, selected = null, dirty = false, busy = false;
+let episodeDraft = false, explicitSelection = false;
 let sampleTimer = null, samplePolls = 0, sampleStopped = false;
 const messages = {
   WORK_CONTEXT_EXPIRED: () => t('播放页已切换、关闭或资料入口已过期。请从当前播放页重新打开作品资料。'),
@@ -69,9 +70,9 @@ async function send(type, payload = {}) {
 function controls() {
   el('fields').disabled = busy;
   el('generate').disabled = busy || !state?.canGenerate || state?.snapshot?.subtitleState === 'loading';
-  el('delete').disabled = busy || !selected;
+  el('delete').disabled = busy || !selected || episodeDraft;
   el('save').disabled = busy || (!state?.snapshot && !selected);
-  el('series-url').disabled = !state?.snapshot;
+  el('series-url').disabled = !state?.snapshot || episodeDraft || !!selected?.episodeGuid;
   lookupEditor.controls();
   reviewEditor.controls();
 }
@@ -83,23 +84,37 @@ function fillProfile(value, preserveLookup = false) {
 }
 function select(key, preserveLookup = false) {
   selected = state.profiles.find(p => p.key === key) || null;
+  episodeDraft = !!state.episodeEditor && !explicitSelection && !selected?.episodeGuid;
   fillProfile(selected || { title: state.snapshot?.hint.title || '' }, preserveLookup);
+  if (episodeDraft) {
+    el('context').value = '';
+    el('tone').value = '';
+  }
   el('profiles').value = selected?.key || '';
   const savedCount = selected && Object.keys(selected.glossary).length;
   bind(el('state'), () => selected ? t('已保存 · {count} 项术语', { count: savedCount }) : t('未保存'));
+  bind(el('editor-heading'), () => episodeDraft ? t('本集资料（待确认）') : t('已确认的作品资料（可编辑）'));
+  if (episodeDraft || selected?.episodeGuid) {
+    el('series-url').value = '';
+    bind(el('scope'), () => t('保存到当前集。'));
+    if (episodeDraft) bind(el('state'), () => t('等待本集分析'));
+  }
   el('target').textContent = selected?.target || state.target;
   el('draft-warning').hidden = true;
   dirty = false;
   updateSummary();
   controls();
 }
-function render(result, key = result.selected, preserveLookup = false) {
-  state = result;
-  const h = result.snapshot?.hint;
+function renderDetected(h) {
   bind(el('detected'), () => h?.title
     ? t('{title}（{evidence}，待核对）', { title: h.title,
       evidence: h.evidence === 'structured' ? t('页面结构化数据') : t('页面标题链接') })
     : h?.seriesId ? t('系列 {id}（待核对）', { id: h.seriesId }) : t('未可靠识别'));
+}
+function render(result, key = result.selected, preserveLookup = false) {
+  state = result;
+  const h = result.snapshot?.hint;
+  renderDetected(h);
   sampleCount();
   el('model').textContent = result.model;
   el('enabled').checked = result.enabled;
@@ -125,10 +140,21 @@ function sampleCount() {
 }
 function watchSamples() {
   clearTimeout(sampleTimer);
-  if (sampleStopped || state?.snapshot?.subtitleState !== 'loading') return;
+  const snapshot = state?.snapshot;
+  if (!snapshot || (snapshot.hint.title && (sampleStopped || snapshot.subtitleState !== 'loading'))) return;
   sampleTimer = setTimeout(async () => {
     try {
-      const result = await send(MSG.WORK_SNAPSHOT_GET);
+      const missingTitle = !snapshot.hint.title;
+      const result = await send(missingTitle ? MSG.WORK_GET : MSG.WORK_SNAPSHOT_GET);
+      if (state.snapshot !== snapshot) return;
+      if (missingTitle && result.snapshot.hint.title) {
+        if (!dirty && !busy && !selected && !lookupEditor.hasPending() && !reviewEditor.hasPending()) {
+          render(result);
+          reviewEditor.refresh();
+          return;
+        }
+        renderDetected(result.snapshot.hint);
+      }
       state.snapshot = result.snapshot;
       if (++samplePolls >= 20 && state.snapshot.subtitleState === 'loading') sampleStopped = true;
       sampleCount(); controls(); watchSamples();
@@ -136,11 +162,13 @@ function watchSamples() {
       sampleStopped = true;
       sampleCount(); controls(); failure(e);
     }
-  }, 1500);
+  }, samplePolls < 20 ? 1500 : 15000);
 }
 el('profiles').addEventListener('change', () => {
   const key = el('profiles').value;
   if (dirty && !confirm(t('放弃尚未保存的修改？'))) { el('profiles').value = selected?.key || ''; return; }
+  explicitSelection = true;
+  el('series-url').value = state.snapshot?.hint.seriesId ? `https://www.crunchyroll.com/series/${state.snapshot.hint.seriesId}` : '';
   select(key);
   const saved = !!selected;
   status(() => saved ? t('已载入确认资料。') : t('新建草稿，尚未参与翻译。'));
@@ -185,7 +213,8 @@ el('work-form').addEventListener('submit', async e => {
       binding: state.snapshot ? t('当前播放作品将关联到这份资料。') : '',
     }))) return;
     busy = true; controls(); status(() => t('正在保存资料…'));
-    const result = await send(MSG.WORK_SAVE, { key: selected?.key, revision: selected?.revision,
+    const result = await send(MSG.WORK_SAVE, { key: episodeDraft ? undefined : selected?.key,
+      revision: episodeDraft ? undefined : selected?.revision, episodeOnly: episodeDraft || (!!state.snapshot && !!selected?.episodeGuid),
       profile, seriesUrl, enabled: el('enabled').checked, allowEmpty: empty });
     dirty = false;
     render(result, result.selected || selected?.key, true);
@@ -215,6 +244,13 @@ const lookupEditor = self.CRSubFix.workLookupUI({
 const reviewEditor = self.CRSubFix.workReviewUI({
   el, state: () => state, busy: () => busy, profile: profileDraft, dirty: markDirty, failure,
   load: () => send(MSG.WORK_REVIEW_GET), save: payload => send(MSG.WORK_REVIEW_SAVE, payload),
+  showAnalysis: analysis => {
+    if (!episodeDraft || dirty || busy || explicitSelection || lookupEditor.hasPending()) return;
+    el('context').value = analysis?.context || '';
+    el('tone').value = analysis?.tone || '';
+    bind(el('state'), () => analysis ? t('本集资料（待确认）') : t('等待本集分析'));
+    updateSummary();
+  },
   errorText: e => messages[e.message] || (() => t('读取或保存本地核对记录失败，未调用翻译接口。')),
 });
 self.CRSubFix.i18n.ready.then(() => {
@@ -227,4 +263,10 @@ self.CRSubFix.i18n.ready.then(() => {
 }).catch(failure);
 window.addEventListener('focus', () => {
   if (state?.snapshot && !busy && !reviewEditor.hasPending()) reviewEditor.refresh();
+});
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (!state?.snapshot || busy || reviewEditor.hasPending()) return;
+  if ((area === 'session' && (changes.mtEpisodeWorkCache || changes['mtEpisodeWorkSource:' + state.snapshot.tabId])) ||
+      (area === 'local' && changes.mtSource))
+    reviewEditor.refresh();
 });

@@ -26,6 +26,34 @@ test('current structured title is retained without a heading; unrelated episode 
   const unrelated = M.detect(noLink, 'https://www.crunchyroll.com/watch/OTHER');
   assert.equal(unrelated.title, ''); assert.equal(unrelated.seriesId, ''); assert.equal(unrelated.episode, null);
 });
+test('autoplay waits through old structured data and unchanged headings before accepting the new episode', async () => {
+  const M = api(), oldUrl = 'https://www.crunchyroll.com/watch/OLD', newUrl = oldUrl.replace('OLD', 'NEXT');
+  const structured = { url: oldUrl, episodeNumber: 3, partOfSeries: { name: 'Old show', url: '/series/OLD-SHOW' } };
+  let records = [structured], tick = 0, series = 'OLD-SHOW';
+  const page = { title: 'Show S1 E3', querySelectorAll: s => s.startsWith('script') ?
+    records.map(row => ({ textContent: JSON.stringify(row) })) : s === 'main h1' ? [{ textContent: page.title }] :
+      [{ href: '/series/' + series, textContent: series }] };
+  assert.equal(M.detect(page, oldUrl).episode, 3);
+  const result = await M.wait(page, () => newUrl, 'NEXT', { now: () => tick, intervalMs: 1, timeoutMs: 5,
+    sleep: async () => {
+      const stale = M.detect(page, newUrl);
+      assert.equal(stale.episode, null); assert.equal(stale.seriesId, ''); assert.equal(stale.title, '');
+      if (++tick === 1) records = [];
+      else { page.title = 'Next show S1 E4'; series = 'NEW-SHOW'; }
+    } });
+  assert.equal(tick, 2); assert.equal(result.episode, 4); assert.equal(result.seriesId, 'NEW-SHOW');
+});
+test('a new tab title does not authenticate an old episode number still in the heading', () => {
+  const M = api(); let heading = 'S1 E3';
+  const page = { title: 'Third episode', querySelectorAll: s => s === 'main h1' ? [{ textContent: heading }] :
+    s.startsWith('script') ? [] : [{ href: '/series/SHOW', textContent: 'Show' }] };
+  assert.equal(M.detect(page, '/watch/THREE').episode, 3);
+  page.title = 'Crunchyroll'; heading = 'Episode S01 E03';
+  assert.equal(M.detect(page, '/watch/FOUR').metadataPending, true);
+  assert.equal(M.detect(page, '/watch/FOUR').episode, null);
+  heading = 'S1 E4';
+  assert.equal(M.detect(page, '/watch/FOUR').episode, 4);
+});
 test('fresh identity repairs blank legacy records and rejects a different series or unverifiable stale title', () => {
   const M = api(), saved = { ...metadata, title: '', englishTitle: 'Grand Blue', season: null, episode: null };
   const value = M.reconcile(metadata, saved);

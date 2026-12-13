@@ -79,5 +79,5 @@ Edit `background.js`, `settings-schema.js` and `protocol.js`, not generated `bac
 2. Validate stable cue IDs, out-of-order streams, partial-progress resume, cancellation, timeout/429, per-work identity, permissions and error sanitization when those surfaces change.
 3. Follow changes must test title/hash variation, format/platform/revision isolation, ambiguous/missing episodes, next/previous navigation, offset inheritance and stale metadata.
 4. Run build, unit tests, privacy scan, relevant browser suites. Report precisely what was tested and what was not.
-5. Keep package/manifest versions consistent: `2.7.0.37` maps to package `2.7.0-relay.37`. Rebuild and package; scan archive/attachments and reachable Git history, not just the working tree.
+5. Keep package/manifest versions consistent: `2.7.0.44` maps to package `2.7.0-relay.44`. Rebuild and package; scan archive/attachments and reachable Git history, not just the working tree.
 6. Publish only reviewed source and release artifacts. Do not upload ignored directories, real samples or another repository's history. Never claim automated scanning proves absolute absence of secrets.

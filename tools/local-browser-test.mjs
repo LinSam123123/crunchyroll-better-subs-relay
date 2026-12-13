@@ -104,6 +104,14 @@ try {
   assert.equal(await page.locator('#localPrepare').isDisabled(), true);
   await page.click('#save');
   await page.waitForFunction(() => !document.getElementById('localPrepare').disabled);
+  await page.selectOption('#source', 'official-ja-JP');
+  await page.selectOption('#target', 'en-US');
+  await page.click('#save');
+  await page.waitForFunction(() => !document.getElementById('localPrepare').disabled);
+  await page.click('#localPrepare');
+  await page.waitForFunction(() => document.getElementById('localStatus').textContent.includes('ready'));
+  await page.click('#test');
+  await page.waitForFunction(() => document.getElementById('sample').textContent.includes('お待たせしました。'));
   for (const locale of ['en', 'zh-Hans', 'zh-Hant', 'ja']) {
     await page.selectOption('[data-ui-language]', locale);
     await page.waitForFunction(lang => document.documentElement.lang === lang, locale);

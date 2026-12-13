@@ -32,10 +32,15 @@ try {
       if (id === delayId) await new Promise(resolve => setTimeout(resolve, 300));
       return route.fulfill({ contentType: 'application/json', body: JSON.stringify({
         audioLocale: id === 'DUB' ? 'en-US' : 'ja-JP',
+        ...(id === 'PROMO' ? { stitchedElements: [
+          { type: 'promo', start: 0, end: 18.5 },
+          { type: 'main', start: 18.5, end: 1458.5, textTracks: [{ format: 'burned_in' }] },
+        ] } : {}),
         // Intentionally omit versions for Japanese sessions.
         versions: id === 'DUB' ? [{ audio_locale: 'ja-JP', guid: 'JP' }] : [],
         subtitles: { 'en-US': `https://www.crunchyroll.com/fixture/${id}.vtt`,
-          'de-DE': `https://www.crunchyroll.com/fixture/${id}-de.vtt` },
+          'de-DE': `https://www.crunchyroll.com/fixture/${id}-de.vtt`,
+          ...(id === 'OFFICIALJA' ? { 'ja-JP': 'https://www.crunchyroll.com/fixture/japanese.vtt' } : {}) },
       }) });
     }
     if (url.pathname.startsWith('/fixture/')) {
@@ -53,7 +58,7 @@ try {
         window.loadCalls = 0; window.playCalls = 0;
         video.load = () => { window.loadCalls++; };
         video.play = () => { window.playCalls++; return Promise.resolve(); };
-        Object.defineProperties(video, { duration: { get: () => 1440 }, currentTime: { get: () => 3 },
+        Object.defineProperties(video, { duration: { value: 1440, writable: true }, currentTime: { value: 3, writable: true },
           paused: { get: () => true }, readyState: { get: () => 4 }, videoWidth: { get: () => 1280 }, videoHeight: { get: () => 720 } });
         fetch(new Request('/playback/v3/FIRST/web/chrome/play', {headers:{Authorization:'fixture-token'}}))
           .then(r => r.json()).then(() => history.pushState({}, '', '/zh-tw/watch/FIRST/title'));
@@ -74,10 +79,29 @@ try {
   await ready('FIRST'); checks.push('Home/series prefetch before watch navigation populates and renders subtitles');
   assert.equal(requests.filter(id => id === 'FIRST').length, 1);
   checks.push('Japanese response without versions uses existing tracks without duplicate playback fetch');
+  const tracks = await page.evaluate(async () => {
+    fixtureVideo.duration = 1458.5;
+    history.pushState({}, '', '/zh-tw/watch/PROMO/title');
+    const response = await fetch('/playback/v3/PROMO/web/chrome/play');
+    return (await response.json()).stitchedElements[1].textTracks;
+  });
+  assert.deepEqual(tracks, []);
+  await page.waitForFunction(() => CRSubFix.episode.current()?.originalCues[0]?.text === 'Synthetic PROMO.vtt');
+  assert.equal(await page.evaluate(() => {
+    fixtureVideo.dispatchEvent(new Event('timeupdate'));
+    return !!document.querySelector('#cr-jp-cc-overlay')?.getClientRects().length;
+  }), false);
+  await page.evaluate(() => {
+    fixtureVideo.currentTime = 21.5;
+    fixtureVideo.dispatchEvent(new Event('seeked'));
+  });
+  await ready('PROMO');
+  await page.evaluate(() => { fixtureVideo.duration = 1440; fixtureVideo.currentTime = 3; });
+  checks.push('Stitched playback suppresses embedded subtitles and shows the first cue only after the promo');
   await page.evaluate(async () => {
     await fetch(new URL('/playback/v3/SECOND/web/edge/play', location.origin));
   });
-  assert.equal(await page.evaluate(() => CRSubFix.episode.current().guid), 'FIRST');
+  assert.equal(await page.evaluate(() => CRSubFix.episode.current().guid), 'PROMO');
   await page.evaluate(() => history.pushState({}, '', '/zh-tw/watch/SECOND/title'));
   await ready('SECOND'); checks.push('Next episode prefetched before route change does not poison the current episode');
   delayId = 'THIRD';
@@ -135,6 +159,18 @@ try {
     document.documentElement.getAttribute('data-cr-jp-status') === 'ready');
   assert.equal(await page.evaluate(() => document.documentElement.getAttribute('data-cr-jp-active')), 'false');
   checks.push('Automatic activation disabled still exposes ready subtitles without enabling the overlay');
+  await worker.evaluate(() => chrome.storage.local.set({
+    uiLanguage: 'ja', mtTarget: 'auto', mtEnabled: true, mtAutoTranslate: true, mtProvider: 'local',
+    relayConfig: { provider: 'local' },
+  }));
+  await page.waitForFunction(() => document.documentElement.getAttribute('data-cr-mt-auto') === 'true');
+  await page.evaluate(() => {
+    history.pushState({}, '', '/zh-tw/watch/OFFICIALJA/title');
+    return fetch('/playback/v4/OFFICIALJA/web/edge/play');
+  });
+  await page.waitForFunction(() => CRSubFix.episode.current()?.activeSource() === 'official-ja-JP'
+    && CRSubFix.episode.current().originalCues[0]?.text === 'Synthetic japanese.vtt', null, { timeout: 8000 });
+  checks.push('Following Japanese interface settings renders official Japanese with English also available');
   assert.deepEqual(errors, []);
   await page.screenshot({ path: path.join(dir, 'playback.png') });
   console.log(JSON.stringify({ checks, pageErrors: errors, documents: documents.length, requests, artifacts: dir }, null, 2));

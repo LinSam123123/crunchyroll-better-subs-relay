@@ -10,7 +10,7 @@
     try {
       const u = new URL(url, 'https://www.crunchyroll.com');
       if (u.origin !== 'https://www.crunchyroll.com') return '';
-      const match = u.pathname.match(/^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?(watch|series)\/([A-Za-z0-9_-]{1,80})(?:\/|$)/i);
+      const match = u.pathname.match(/^\/(?:[a-z]{2}(?:-(?:[a-z]{2}|\d{3}))?\/)?(watch|series)\/([A-Za-z0-9_-]{1,80})(?:\/|$)/i);
       return match?.[1] === kind ? match[2] : '';
     } catch (_) { return ''; }
   }
@@ -51,20 +51,25 @@
   }
   // Only current-episode structured data or scoped heading/breadcrumb links,
   // never arbitrary recommendation links or a guessed split of document.title.
-  function detect(doc, url) {
+  const lastPage = new WeakMap();
+  function labelEpisode(label) {
+    const match = label.match(/\bS\s*(\d{1,2})\s*[-: ]*E\s*(\d{1,3})\b/i) ||
+      label.match(/第\s*(\d{1,2})\s*季\s*第\s*(\d{1,3})\s*[集话話]/);
+    return match ? { season: Number(match[1]), episode: Number(match[2]) } : null;
+  }
+  function pageEvidence(doc, url) {
     const guid = route(url, 'watch');
-    const found = [], named = [];
+    const episodes = [];
+    let otherEpisode = false;
     let visited = 0;
     function walk(node, depth = 0) {
       if (!node || typeof node !== 'object' || depth > 12 || ++visited > 1500) return;
       if (Array.isArray(node)) { node.forEach(n => walk(n, depth + 1)); return; }
       const episodeId = route(node.url || node['@id'] || node.mainEntityOfPage?.['@id'], 'watch');
       const series = node.partOfSeries || node.partOfSeason?.partOfSeries;
-      if (episodeId === guid && series && typeof series === 'object') {
-        const seriesId = route(series.url || series['@id'], 'series');
-        const title = String(series.name || '').trim().slice(0, 200);
-        if (title) named.push(title);
-        if (seriesId) found.push({ seriesId, title, evidence: 'structured' });
+      if (episodeId && (series || node.episodeNumber != null || node['@type'] === 'TVEpisode')) {
+        if (episodeId === guid) episodes.push(node);
+        else otherEpisode = true;
       }
       Object.values(node).forEach(n => walk(n, depth + 1));
     }
@@ -72,7 +77,31 @@
       if (script.textContent.length > 250000) continue;
       try { walk(JSON.parse(script.textContent)); } catch (_) { /* Invalid site metadata is optional. */ }
     }
-    if (!found.length) {
+    const labels = [doc.title || '', ...Array.from(doc.querySelectorAll('main h1'), h => h.textContent || '')];
+    const signature = JSON.stringify(labels);
+    const numbers = labels.map(labelEpisode).filter(Boolean);
+    const ids = numbers.map(n => n.season + ':' + n.episode);
+    const last = lastPage.get(doc);
+    const previousLabels = last && last.guid !== guid ? last.signature : last?.previousLabels;
+    const previousIds = last && last.guid !== guid ? last.ids : last?.previousIds;
+    lastPage.set(doc, { guid, signature, previousLabels, ids, previousIds });
+    const canonical = route(doc.querySelector?.('link[rel="canonical"]')?.href, 'watch');
+    const staleNumbers = ids.some(id => previousIds?.includes(id));
+    const stale = !episodes.length && (otherEpisode || (canonical && canonical !== guid) || previousLabels === signature || staleNumbers);
+    return { guid, episodes, numbers: staleNumbers ? [] : numbers, stale: !!stale };
+  }
+  function detect(doc, url, page = pageEvidence(doc, url)) {
+    const { guid, episodes, stale } = page;
+    const found = [], named = [];
+    for (const node of episodes) {
+      const series = node.partOfSeries || node.partOfSeason?.partOfSeries;
+      if (!series) continue;
+      const seriesId = route(series.url || series['@id'], 'series');
+      const title = String(series.name || '').trim().slice(0, 200);
+      if (title) named.push(title);
+      if (seriesId) found.push({ seriesId, title, evidence: 'structured' });
+    }
+    if (!found.length && !stale) {
       for (const a of doc.querySelectorAll('main h1 a[href], main a[href]:has(h1), [aria-label="Breadcrumb"] a[href], [aria-label="breadcrumb"] a[href], .erc-current-media-info .current-media-parent-ref a.show-title-link[href]')) {
         const seriesId = route(a.href, 'series');
         const title = a.textContent.trim().slice(0, 200);
@@ -99,6 +128,8 @@
     const old = db.profiles.find(v => v.key === p.key);
     if ((p.key && !old) || (old && old.revision !== p.revision)) fail('WORK_CHANGED');
     if (old && old.target !== target) fail('INVALID_WORK_PROFILE');
+    if (p.episodeOnly && (!snapshot || p.seriesUrl || (old && old.episodeGuid !== snapshot.hint.guid))) fail('INVALID_WORK_PROFILE');
+    if (old?.episodeGuid && (p.seriesUrl || (snapshot && old.episodeGuid !== snapshot.hint.guid))) fail('INVALID_WORK_PROFILE');
     if (!old && db.profiles.length >= 40) fail('WORK_PROFILE_LIMIT');
     const data = profile(p.profile);
     if (!data.context && !data.tone && !Object.keys(data.glossary).length && p.allowEmpty !== true) fail('EMPTY_WORK_PROFILE');
@@ -109,6 +140,7 @@
     };
     const changed = !old || translationData(old) !== translationData(data);
     const record = { ...data, key: old?.key || crypto.randomUUID(), revision: changed ? crypto.randomUUID() : old.revision,
+      ...(p.episodeOnly || old?.episodeGuid ? { episodeGuid: old?.episodeGuid || snapshot.hint.guid } : {}),
       target, updated: Date.now() };
     db.profiles = db.profiles.filter(v => v.key !== record.key).concat(record);
     if (snapshot) {
@@ -192,5 +224,5 @@
     return data;
   }
   self.CRSubFix = self.CRSubFix || {};
-  self.CRSubFix.workProfiles = { route, hint, samples, detect, profile, resolve, token, read, save, remove, generate, requestDraft, generateEpisode };
+  self.CRSubFix.workProfiles = { route, hint, samples, pageEvidence, detect, profile, resolve, token, read, save, remove, generate, requestDraft, generateEpisode };
 })();

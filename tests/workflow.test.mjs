@@ -30,7 +30,7 @@ function workflow(options = {}) {
     fetchCuesForLocale: async () => options.fetch ? options.fetch() : ({ cues: state.cues, rawText: '' }), _signRawAss: null,
     mtTuning: () => ({ batch: options.batch || 1, concurrency: options.concurrency || 1,
       maxChars: 500, pace: 0, timeout: 35000, rateWait: 0, retries: 2 }),
-    buildSignsAss: () => null, extractSignTexts: () => null,
+    manualSourceEpoch: 0, isCustomId: id => String(id).startsWith('custom:'),
     STORAGE: { lsGet: k => cache.get(k), lsSet: (k, v) => {
       if (options.storageFails) return false;
       cache.set(k, json(v)); return true;
@@ -71,6 +71,9 @@ function workflow(options = {}) {
     },
   });
   load(ctx, 'lib/mt-utils.js');
+  load(ctx, 'lib/subtitle-parser.js');
+  load(ctx, 'lib/sign-track.js');
+  Object.assign(ctx, ctx.CRSubFix.signTrack);
   load(ctx, 'lib/i18n.js');
   load(ctx, 'lib/i18n-player.js');
   ctx.CRSubFix.i18n.setLanguage('en');
@@ -243,12 +246,20 @@ test('parallel translate clicks only start one operation', async () => {
   await first;
   assert.equal(w.requests.length, 2);
 });
-test('manual cancellation stops new requests and never installs partial track', async () => {
+test('manual cancellation saves the in-flight batch without changing tracks and resume sends only the remainder', async () => {
   let w;
-  w = workflow({ rpc: async p => { w.ctx.cancel(); return { ok: true, translations: p.texts }; } });
+  w = workflow({ rpc: async (p, n) => {
+    if (n === 1) w.ctx.cancel();
+    return { ok: true, translations: p.texts };
+  } });
   await w.ctx.run();
   assert.equal(w.requests.length, 1);
   assert.equal(w.tracks.size, 0);
+  assert.equal(w.state.paused, true);
+  assert.deepEqual([...w.durable.values()][0], ['Hello', null]);
+  await w.state.resume();
+  assert.deepEqual(w.requests.map(p => p.texts), [['Hello'], ['World']]);
+  assert.equal([...w.tracks.values()][0].incomplete, false);
 });
 test('subtitle loading failure is persistent and does not send a paid request', async () => {
   const w = workflow({ fetch: async () => null });
@@ -353,6 +364,17 @@ test('refresh restores extension-stored results even when site storage is unavai
   assert.deepEqual(refreshed.requests[0].texts, ['World']);
   assert.equal(refreshed.ctx.CRSubFix.lastTranslationStats.resumed, 1);
 });
+test('batch retry incorporates edits and work saved by another player after a partial failure', async () => {
+  const w = workflow({ rpc: (p, n) => n === 2 ? { ok: false, error: 'TIMEOUT_UNKNOWN' }
+    : { ok: true, translations: ['initial'] } });
+  await w.ctx.run();
+  const key = [...w.durable.keys()][0];
+  w.durable.set(key, ['manual correction', 'completed in another player']);
+  await w.actions.at(-1).retry();
+  assert.equal(w.requests.length, 2);
+  assert.deepEqual(json([...w.tracks.values()][0].srcCues.map(c => c.text)), w.durable.get(key));
+});
+
 test('failed extension cache read stops before paid work; failed write retains visible output', async () => {
   const blocked = workflow({ cacheUnavailable: true });
   await blocked.ctx.run();
@@ -380,12 +402,50 @@ test('a seek reprioritizes unsent batches without duplicating completed work', a
 });
 test('progressive updates do not override a manual source switch', async () => {
   const w = workflow({ rpc: (p, n, state) => {
-    if (n === 2) state.selected = 'native-track';
+    if (n === 2) { state.selected = 'native-track'; w.ctx.manualSourceEpoch++; }
     return { ok: true, translations: p.texts };
   } });
   await w.ctx.run();
   assert.equal(w.state.selected, 'native-track');
   assert.equal([...w.tracks.values()][0].incomplete, false);
+});
+
+test('a manual source switch during the initial subtitle download remains active', async () => {
+  let deliver;
+  const w = workflow({ fetch: () => new Promise(resolve => { deliver = resolve; }) });
+  const running = w.ctx.run();
+  w.state.selected = 'native-track';
+  w.ctx.manualSourceEpoch++;
+  deliver({ cues: w.state.cues, rawText: '' });
+  await running;
+  assert.equal(w.state.selected, 'native-track');
+  assert.equal([...w.tracks.values()][0].incomplete, false);
+});
+
+test('ASS signs use one result in both renderers and reuse legacy progress', async () => {
+  const rawText = [
+    '[Script Info]', '[Events]',
+    'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+    'Dialogue: 0,0:00:04.00,0:00:05.00,Default,,0,0,0,,{\\move(7,8,9,10)}Moving sign',
+    'Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hello',
+    'Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,{\\pos(7,8)}School sign',
+  ].join('\n');
+  const durable = new Map();
+  const w = workflow({ durable, fetch: () => ({ rawText, cues: w.ctx.CRSubFix.parser.parseSubtitles(rawText, 'test.ass') }) });
+  await w.ctx.run();
+  assert.deepEqual(w.requests.flatMap(request => request.texts), ['Hello', 'School sign', 'Moving sign']);
+  const track = [...w.tracks.values()][0];
+  assert.equal(track.srcCues[1].text, '译文:School sign');
+  assert.match(track.signRawAss, /\\pos\(7,8\)\}译文:School sign/);
+  assert.match(track.signRawAss, /\\move\(7,8,9,10\)\}译文:Moving sign/);
+  const [key] = durable.keys();
+  durable.set(key, ['已存对白', null, '已存移动字', null, '旧版招牌']);
+  const reload = workflow({ durable, fetch: () => ({ rawText, cues: reload.ctx.CRSubFix.parser.parseSubtitles(rawText, 'test.ass') }) });
+  await reload.ctx.run();
+  assert.equal(reload.requests.length, 0);
+  const restored = [...reload.tracks.values()][0];
+  assert.equal(restored.srcCues[1].text, '旧版招牌');
+  assert.match(restored.signRawAss, /\\pos\(7,8\)\}旧版招牌/);
 });
 test('startup near the middle uses a small first batch and chronological context within each batch', async () => {
   const w = workflow({ batch: 30, time: 200 });

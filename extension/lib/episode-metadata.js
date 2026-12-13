@@ -4,13 +4,11 @@
   const number = v => /^\d{1,4}$/.test(String(v ?? '')) ? Number(v) : null;
   function detect(doc, url) {
     const W = self.CRSubFix.workProfiles;
-    const hint = W.detect(doc, url), records = [];
-    let visited = 0;
-    function walk(node, depth = 0) {
-      if (!node || typeof node !== 'object' || depth > 12 || ++visited > 1500) return;
-      if (Array.isArray(node)) { node.forEach(n => walk(n, depth + 1)); return; }
+    const page = W.pageEvidence(doc, url);
+    const hint = W.detect(doc, url, page), records = [];
+    for (const node of page.episodes) {
       const episode = number(node.episodeNumber);
-      if (episode > 0 && W.route(node.url || node['@id'] || node.mainEntityOfPage?.['@id'], 'watch') === hint.guid) {
+      if (episode > 0) {
         const series = node.partOfSeries || node.partOfSeason?.partOfSeries || {};
         const names = [series.alternateName].flat().filter(n => typeof n === 'string');
         records.push({ episode, season: number(node.partOfSeason?.seasonNumber),
@@ -18,23 +16,16 @@
             (/^[\x20-\x7e]+$/.test(series.name || '') ? text(series.name) : ''),
           aliases: names.slice(0, 6).map(n => text(n)).filter(Boolean) });
       }
-      Object.values(node).forEach(n => walk(n, depth + 1));
-    }
-    for (const script of [...doc.querySelectorAll('script[type="application/ld+json"]')].slice(0, 20)) {
-      if (script.textContent.length > 250000) continue;
-      try { walk(JSON.parse(script.textContent)); } catch (_) {}
     }
     const identities = new Set(records.map(r => `${r.season}:${r.episode}`));
     let data = identities.size === 1 ? records[0] : {};
-    if (!records.length && hint.guid) {
-      const values = [doc.title, ...doc.querySelectorAll('main h1')].map(v => typeof v === 'string' ? v : v?.textContent || '');
-      const labels = values.map(v => v.match(/\bS\s*(\d{1,2})\s*[-: ]*E\s*(\d{1,3})\b/i) ||
-        v.match(/第\s*(\d{1,2})\s*季\s*第\s*(\d{1,3})\s*[集话話]/)).filter(Boolean);
-      if (labels.length && new Set(labels.map(m => `${m[1]}:${m[2]}`)).size === 1)
-        data = { season: Number(labels[0][1]), episode: Number(labels[0][2]) };
+    if (!records.length && !page.stale && hint.guid) {
+      const [first] = page.numbers;
+      if (first && page.numbers.every(n => n.season === first.season && n.episode === first.episode)) data = first;
     }
     const pageLanguage = self.CRSubFix.searchNames?.locale(doc.documentElement?.lang, url) || text(doc.documentElement?.lang, 30);
-    return { ...hint, ...data, pageLanguage, episode: data.episode ?? null, season: data.season ?? null };
+    return { ...hint, ...data, ...(page.stale ? { metadataPending: true } : {}), pageLanguage,
+      episode: data.episode ?? null, season: data.season ?? null };
   }
   function validate(value, guid) {
     const base = self.CRSubFix.workProfiles.hint(value, guid);
@@ -56,13 +47,13 @@
   }
   const ready = value => !!value?.seriesId && value.season > 0 && value.episode > 0;
   async function wait(doc, getUrl, guid, { timeoutMs = 30000, intervalMs = 250,
-    now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) } = {}) {
+    now = Date.now, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), accept = ready } = {}) {
     const end = now() + timeoutMs;
     for (;;) {
       const url = getUrl();
       if (self.CRSubFix.workProfiles.route(url, 'watch') !== guid) return null;
       const metadata = detect(doc, url);
-      if (ready(metadata) || now() >= end) return metadata;
+      if (accept(metadata) || now() >= end) return metadata;
       await sleep(intervalMs);
     }
   }
