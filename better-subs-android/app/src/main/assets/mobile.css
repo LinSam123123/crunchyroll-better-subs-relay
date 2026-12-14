@@ -1,0 +1,8 @@
+html,body{width:100%!important;min-width:0!important;max-width:100%!important;margin:0 auto!important;box-sizing:border-box}
+input,select,textarea,button{max-width:100%;min-width:0}
+body{overflow-wrap:anywhere}
+@media(max-width:520px){
+  header,.row,.actions{flex-wrap:wrap}
+  main,section,form,fieldset{min-width:0;max-width:100%;box-sizing:border-box}
+  .row>*{min-width:0}
+}

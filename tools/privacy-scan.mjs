@@ -8,6 +8,16 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const topFiles = new Set(['README.md', 'README.en.md', 'README.ja.md', 'README.ko.md', 'AGENTS.md', 'CONTRIBUTING.md', 'LICENSE',
   'NOTICE.md', 'THIRD_PARTY_NOTICES.md', '.gitignore', '.gitattributes', 'package.json', 'package-lock.json', 'upstream-files.json']);
 const skipped = new Set(['.git', 'node_modules', 'artifacts']);
+const androidBuildDirs = new Set(['better-subs-android/.gradle','better-subs-android/build',
+  'better-subs-android/app/build','better-subs-android/output','better-subs-android/app/src/main/assets/extension']);
+const androidSources = [
+  /^(?:README\.md|\.gitignore|bundle\.mjs|gradlew(?:\.bat)?|gradle\.properties|(?:build|settings|app\/build)\.gradle)$/,
+  /^gradle\/wrapper\/gradle-wrapper\.(?:properties|jar)$/,
+  /^tests\/(?:playback\.test\.mjs|(?:mobile|touch)\.pw\.js)$/,
+  /^app\/src\/main\/(?:AndroidManifest\.xml|res\/(?:drawable\/ic_launcher|xml\/network)\.xml)$/,
+  /^app\/src\/main\/java\/app\/bettersubs\/mobile\/\w+\.java$/,
+  /^app\/src\/main\/assets\/(?:LICENSE|index\.html|[\w-]+\.(?:js|css)|icons\/[\w-]+\.svg|vendor\/(?:LICENSE|NOTICE\.md|[\w-]+\.js))$/,
+];
 const patterns = [
   ['relay-key', /sk-[A-Za-z0-9_-]{24,}/],
   ['github-token', /(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})/],
@@ -17,6 +27,10 @@ const patterns = [
   ['signed-url', /https?:[^\s"'<>]+[?&](?:token|access_token|api_key|signature|X-Amz-Signature)=[A-Za-z0-9_%.-]{16,}/i],
 ];
 export function allowed(filename) {
+  if (filename.startsWith('better-subs-android/')) {
+    const relative = filename.slice('better-subs-android/'.length);
+    return androidSources.some(pattern => pattern.test(relative));
+  }
   return topFiles.has(filename) || /^(?:extension\/|tests\/[\w.-]+\.mjs$|tools\/[\w.-]+\.mjs$|\.github\/(?:workflows\/ci\.yml|ISSUE_TEMPLATE\/bug_report\.yml)$)/.test(filename)
     && !/(?:^|\/)(?:\.git|node_modules|artifacts|reports|_metadata)(?:\/|$)/.test(filename)
     && !/\.(?:csv|ass|srt|ssa|vtt|log|zip|tgz|pem|key)$/i.test(filename);
@@ -44,6 +58,7 @@ export async function scan(secretFiles = []) {
     for (const entry of await readdir(directory, { withFileTypes: true })) {
       if (!prefix && skipped.has(entry.name)) continue;
       const name = prefix + entry.name, absolute = path.join(directory, entry.name);
+      if (entry.isDirectory() && androidBuildDirs.has(name)) continue;
       if (entry.isDirectory()) await visit(absolute, name + '/');
       else if (entry.isFile()) {
         if (!prefix && /^crunchyroll-better-subs-relay-[\d.]+-beta\.zip$/.test(name)) {

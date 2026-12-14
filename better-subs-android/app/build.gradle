@@ -1,0 +1,29 @@
+plugins { id 'com.android.application' }
+android {
+    namespace 'app.bettersubs.mobile'
+    compileSdk 36
+    defaultConfig {
+        applicationId 'app.bettersubs.mobile'
+        minSdk 26
+        targetSdk 36
+        versionCode 4
+        versionName '2.2.0'
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+def bundle = tasks.register('bundleExtension', Exec) {
+    workingDir rootDir
+    inputs.dir rootProject.file('../extension')
+    inputs.files 'src/main/assets/content-adapter.js', 'src/main/assets/screen.js',
+        'src/main/assets/touch.js', 'src/main/assets/icons', '../bundle.mjs'
+    outputs.dir 'src/main/assets/extension'
+    commandLine 'node', 'bundle.mjs'
+}
+preBuild.dependsOn bundle
+dependencies {
+    implementation 'androidx.webkit:webkit:1.14.0'
+    implementation 'com.google.mlkit:translate:17.0.3'
+}

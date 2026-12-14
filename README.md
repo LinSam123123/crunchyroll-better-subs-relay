@@ -1,5 +1,7 @@
 # Crunchyroll Better Subs Relay
 
+**Android 独立测试版**：[Better Subs 2.2 下载](https://github.com/LinSam123123/crunchyroll-better-subs-relay/releases/tag/android-v2.2.0-beta) · [操作说明与源码](better-subs-android/README.md)。内置 Relay 46 Beta，支持触屏拖动进度和横屏自动全屏。
+
 本地翻译（实验）：在翻译设置选择「浏览器本地翻译（免 Key）」，选好原文、译文并保存，再点击「准备本地翻译」。首次需要下载浏览器语言模型，准备完成后保持设置页打开，返回播放器开始翻译。已完成字幕可先显示，支持暂停与续译。自动原文默认准备英语；改用其他源语言时需重新准备对应语言对。是否可用取决于浏览器、设备和语言对，不会自动转用收费接口，也不使用作品资料或术语提示。切换本地引擎会保留原有云端配置与 Key。
 
 [English](README.en.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [AI agent 指南](AGENTS.md) · [下载 Beta](https://github.com/LinSam123123/crunchyroll-better-subs-relay/releases)

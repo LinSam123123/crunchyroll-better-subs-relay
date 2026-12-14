@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'">
+<title>Better Subs</title>
+<link rel="icon" href="icons/captions.svg">
+<link rel="stylesheet" href="ui.css">
+<header>
+  <button id="toggle"><img src="icons/captions.svg" alt=""><span>Better Subs<small id="status">选择字幕</small></span></button>
+  <button id="link" title="打开视频"><img src="icons/link.svg" alt="打开视频"></button>
+  <button id="quick" title="字幕设置"><img src="icons/settings-2.svg" alt="字幕设置"></button>
+  <button id="maximize" title="横屏全屏"><img src="icons/maximize.svg" alt="横屏全屏"></button>
+  <button id="close" hidden title="收起"><img src="icons/chevron-down.svg" alt="收起"></button>
+</header>
+<main hidden>
+  <nav><button data-tab="sub">字幕</button><button data-tab="options">翻译设置</button><button data-tab="source">视频</button></nav>
+  <div id="full" hidden>
+    <div class="row"><b>Crunchyroll</b><small id="ready"></small></div>
+    <button data-action="menu"><img src="icons/captions.svg" alt="">选择字幕与配音</button>
+    <button class="accent" data-action="translate"><img src="icons/languages.svg" alt=""><span>开始翻译</span></button>
+    <div class="grid">
+      <button data-action="external">外部字幕</button><button data-action="work">作品资料与校对</button>
+      <button data-action="upload">导入字幕</button><button data-action="export">导出字幕</button>
+      <button data-action="timing">同步校正</button><button data-action="options">本集翻译选项</button>
+      <button data-action="toggle">显隐字幕</button><button data-action="clear">移除本集译轨</button>
+    </div>
+    <button data-page="popup.html"><img src="icons/settings-2.svg" alt="">字幕样式与偏好</button>
+    <button data-page="help.html">使用指南</button>
+  </div>
+  <div id="pages" hidden></div>
+  <p id="feedback" role="status" hidden></p>
+  <section id="sub">
+    <h2>字幕来源</h2>
+    <div class="row"><select id="tracks" aria-label="官方字幕"></select><button id="load">加载</button></div>
+    <button id="import"><img src="icons/folder-open.svg" alt="">导入本地字幕</button>
+    <p id="filename"></p>
+    <div class="row"><b id="language"></b><small id="engineName"></small></div>
+    <progress max="1" value="0"></progress>
+    <div class="row"><button id="translate" class="accent"><img src="icons/languages.svg" alt=""><span>开始翻译</span></button>
+      <button id="export" title="导出 SRT"><img src="icons/download.svg" alt="导出 SRT"></button></div>
+    <h2>画面</h2>
+    <div id="mode"><button data-value="both">双语</button><button data-value="target">译文</button><button data-value="original">原文</button><button data-value="off">关闭</button></div>
+    <div class="row control">字号<input id="size" type="range" min="11" max="36" aria-label="字号"><output id="points"></output></div>
+    <div class="row control">延迟<button id="minus" title="提前 100 毫秒"><img src="icons/minus.svg" alt="提前"></button>
+      <button id="offset" title="重置"></button><button id="plus" title="延后 100 毫秒"><img src="icons/plus.svg" alt="延后"></button></div>
+    <div id="preview"></div>
+  </section>
+  <section id="options" hidden>
+    <label>翻译方式<select id="engine"><option value="local">本地翻译 · ML Kit</option><option value="relay">中转 · Chat Completions</option></select></label>
+    <div class="row"><label>原文<select id="from"></select></label><label>译文<select id="to"></select></label></div>
+    <p id="hint">首次翻译需要联网下载语言模型。</p>
+    <div id="relay" hidden>
+      <label>接口地址<input id="url" type="url" placeholder="https://relay.example/v1"></label>
+      <label>模型<input id="model" placeholder="模型名称"></label>
+      <label>API Key<input id="key" type="password" autocomplete="off"></label>
+      <button id="remove"><img src="icons/trash-2.svg" alt="">清除密钥</button>
+    </div>
+    <button class="accent" id="save"><img src="icons/check.svg" alt="">保存设置</button>
+    <button id="clear">清除翻译缓存</button>
+  </section>
+  <section id="source" hidden>
+    <label>Crunchyroll 视频链接<input id="address" type="url" placeholder="https://www.crunchyroll.com/watch/…"></label>
+    <button class="accent" id="go"><img src="icons/link.svg" alt="">打开链接</button>
+    <div class="row"><button id="home"><img src="icons/house.svg" alt="">首页</button><button id="refresh"><img src="icons/refresh-cw.svg" alt="">刷新</button></div>
+    <button id="video"><img src="icons/film.svg" alt="">打开本地视频</button>
+    <label>在线播放器<select id="edition"><option value="full">完整模式 · Relay 46 Beta</option><option value="simple">简洁模式 · 1.0</option></select></label>
+  </section>
+</main>
+<script src="vendor/subtitle-parser.js"></script>
+<script src="timeline.js"></script>
+<script src="runtime.js"></script>
+<script src="extension/background-worker.js"></script>
+<script src="ui.js"></script>
+</html>
